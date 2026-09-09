@@ -114,7 +114,7 @@ void IVTrace_CreateSimple(IVTrace *trace, float voc, float isc, float vmp, float
 }
 
 void IVTrace_CreateCellTrace(IVTrace *trace, float voc, float isc, float n_ideal,
-                              float series_r, float irradiance_ratio) {
+                              float series_r, float irradiance_ratio, float temp_c) {
     memset(trace, 0, sizeof(IVTrace));
 
     if (irradiance_ratio <= 0.001f) {
@@ -126,9 +126,16 @@ void IVTrace_CreateCellTrace(IVTrace *trace, float voc, float isc, float n_ideal
         return;
     }
 
+    // Temperature corrections (typical c-Si: Voc -0.27%/K, Isc +0.05%/K, Vt ~ T)
+    float dT = temp_c - 25.0f;
+    voc = voc * (1.0f - 0.0027f * dT);
+    if (voc < 0.05f)
+        voc = 0.05f;
+    isc = isc * (1.0f + 0.0005f * dT);
+
     // Scale parameters with irradiance
     float Iph = isc * irradiance_ratio; // Photo-generated current
-    float Vt = 0.026f; // Thermal voltage at 25C
+    float Vt = 0.02585f * (temp_c + 273.15f) / 298.15f; // Thermal voltage at cell temp
 
     // Voc adjustment with irradiance
     float scaled_voc = voc;

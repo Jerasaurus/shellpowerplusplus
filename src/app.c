@@ -93,6 +93,104 @@ const CellPreset CELL_PRESETS[] = {
 };
 const int CELL_PRESET_COUNT = sizeof(CELL_PRESETS) / sizeof(CELL_PRESETS[0]);
 
+//------------------------------------------------------------------------------
+// MPPT converter models (formulas + provenance in MPPT_NOTES.md)
+//------------------------------------------------------------------------------
+
+// ponytail: PLACEHOLDER TPEE curve - swap for datasheet points when the user provides them
+static const float TPEE_CURVE[][2] = {
+    {1.0f, 0.990f}, {1.5f, 0.985f}, {2.0f, 0.978f}, {3.0f, 0.965f}, {4.0f, 0.950f}, {5.0f, 0.935f},
+};
+static const int TPEE_CURVE_N = sizeof(TPEE_CURVE) / sizeof(TPEE_CURVE[0]);
+
+float MpptEfficiency(int mppt_type, float boost_ratio) {
+    if (mppt_type == MPPT_NONE)
+        return 1.0f;
+    if (boost_ratio < 1.0f)
+        boost_ratio = 1.0f; // boost-only converters
+
+    if (mppt_type == MPPT_PHOTON) {
+        float eff = 0.9948f - 0.0052f * boost_ratio;
+        return eff > 0 ? eff : 0; // linear fit extrapolates negative at extreme boost
+    }
+
+    // TPEE: piecewise linear over the curve, clamped at the ends
+    if (boost_ratio <= TPEE_CURVE[0][0])
+        return TPEE_CURVE[0][1];
+    for (int i = 1; i < TPEE_CURVE_N; i++) {
+        if (boost_ratio <= TPEE_CURVE[i][0]) {
+            float t = (boost_ratio - TPEE_CURVE[i - 1][0]) / (TPEE_CURVE[i][0] - TPEE_CURVE[i - 1][0]);
+            return TPEE_CURVE[i - 1][1] + t * (TPEE_CURVE[i][1] - TPEE_CURVE[i - 1][1]);
+        }
+    }
+    return TPEE_CURVE[TPEE_CURVE_N - 1][1];
+}
+
+// Net-of-converter operating point: a boost converter's efficiency depends on the
+// operating voltage, so the best point maximizes P*eff, not P. Vmp above Vbatt is
+// unreachable for a boost-only converter - it sits at Vin = Vbatt instead.
+float MpptNetPower(int mppt_type, float vbatt, float vin_min, const IVTrace *trace, float *out_v, float *out_i,
+                   float *out_eff) {
+    if (mppt_type == MPPT_NONE || trace->n_samples < 2) {
+        if (out_v) *out_v = trace->Vmp;
+        if (out_i) *out_i = trace->Imp;
+        if (out_eff) *out_eff = 1.0f;
+        return trace->Vmp * trace->Imp;
+    }
+
+    float bestNet = 0, bestV = 0, bestI = 0, bestEff = 1.0f;
+    for (int i = 0; i < trace->n_samples; i++) {
+        float v = trace->V[i], cur = trace->I[i];
+        if (v <= 0.1f)
+            continue;
+        if (vin_min > 0 && v < vin_min)
+            continue; // below the converter's tracking window
+        float eff;
+        if (v > vbatt) {
+            // Unreachable by a boost converter: operate at Vin = Vbatt on the curve
+            v = vbatt;
+            cur = IVTrace_InterpI(trace, vbatt);
+            eff = MpptEfficiency(mppt_type, 1.0f);
+        } else {
+            eff = MpptEfficiency(mppt_type, vbatt / v);
+        }
+        float net = v * cur * eff;
+        if (net > bestNet) {
+            bestNet = net;
+            bestV = v;
+            bestI = cur;
+            bestEff = eff;
+        }
+    }
+    if (out_v) *out_v = bestV;
+    if (out_i) *out_i = bestI;
+    if (out_eff) *out_eff = bestEff;
+    return bestNet;
+}
+
+// Clear-sky POA irradiance: Meinel air-mass attenuation on a 1353 W/m2 solar
+// constant scaled by the user's irradiance knob (1000 = clear day, AM1 ~ 950),
+// plus 10% sky-diffuse weighted by the surface's sky-view factor. Shaded cells
+// keep only diffuse. This one function feeds all three simulation paths.
+float ComputeCellIrradiance(float g_setting, float sun_alt_deg, float cos_inc, bool is_shaded, float normal_up) {
+    if (sun_alt_deg <= 0)
+        return 0;
+    float sinAlt = sinf(sun_alt_deg * DEG2RAD);
+    if (sinAlt < 0.02f)
+        sinAlt = 0.02f;
+    float am = 1.0f / sinAlt;
+    float dni = (g_setting / 1000.0f) * 1353.0f * powf(0.7f, powf(am, 0.678f));
+    float skyView = 0.5f * (1.0f + (normal_up > 0 ? normal_up : 0));
+    float diffuse = 0.10f * dni * skyView;
+    float beam = is_shaded ? 0.0f : dni * (cos_inc > 0 ? cos_inc : 0);
+    return beam + diffuse;
+}
+
+float CellTempFromIrradiance(float ambient_c, float poa_wm2) {
+    // NOCT model: T_cell = T_amb + (NOCT - 20) / 800 * G, NOCT = 45 C
+    return ambient_c + (45.0f - 20.0f) / 800.0f * poa_wm2;
+}
+
 const CellPreset *GetPreset(AppState *app, int index) {
     if (index >= 0 && index < CELL_PRESET_COUNT)
         return &CELL_PRESETS[index];
@@ -233,6 +331,14 @@ void AppInit(AppState *app) {
     app->cell = CELL_PRESETS[0];
     LoadUserPresets(app);
 
+    // Auto-wire
+    app->auto_wire.num_strings = 3;
+    app->auto_wire.total_diodes = 9;
+    app->auto_wire.max_per_string = 130;
+    app->auto_wire.orientation = 0; // auto
+
+    app->bypass_marker_scale = 1.5f;
+
     // Strings
     app->string_count = 0;
     app->next_string_id = 0;
@@ -253,14 +359,20 @@ void AppInit(AppState *app) {
     // Snap settings
     InitSnap(app);
 
-    // Simulation defaults
-    app->sim_settings.latitude = 37.4f;
-    app->sim_settings.longitude = -87.2f;
-    app->sim_settings.year = 2024;
-    app->sim_settings.month = 6;
-    app->sim_settings.day = 21;
+    // Simulation defaults: World Solar Challenge - Darwin, start of September,
+    // car driving south down the Stuart Highway
+    app->sim_settings.latitude = -12.46f;
+    app->sim_settings.longitude = 130.84f;
+    app->sim_settings.year = 2025;
+    app->sim_settings.month = 9;
+    app->sim_settings.day = 1;
     app->sim_settings.hour = 12.0f;
+    app->sim_settings.heading = 180.0f;
     app->sim_settings.irradiance = 1000.0f;
+    app->sim_settings.mppt_type = MPPT_NONE;
+    app->sim_settings.battery_voltage = 120.0f;
+    app->sim_settings.mppt_vin_min = 0.0f; // enter the converter's datasheet minimum
+    app->sim_settings.ambient_temp = 25.0f;
     app->sim_run = false;
 
     // UI
@@ -455,6 +567,10 @@ void UpdateMeshTransform(AppState *app) {
     // Update bounds to final position
     app->mesh_bounds.min = (Vector3) {newMin.x + finalX, newMin.y + finalY, newMin.z + finalZ};
     app->mesh_bounds.max = (Vector3) {newMax.x + finalX, newMax.y + finalY, newMax.z + finalZ};
+
+    // Rescale/rotate moved the surface under existing cells — stored lifts are stale
+    for (int i = 0; i < app->cell_count; i++)
+        RecomputeCellLift(app, &app->cells[i]);
 }
 
 //------------------------------------------------------------------------------
@@ -490,6 +606,70 @@ Vector3 CellGetWorldTangent(AppState *app, SolarCell *cell) {
     Vector3 worldTangent = Vector3Transform(cell->local_tangent, dirTransform);
     return Vector3Normalize(worldTangent);
 }
+
+// Lift (m along normal) needed so the flat cell quad clears a concave shell:
+// sample the mesh height over the cell footprint and rise above the highest
+// point, capped so a bad spot can't make the cell hover absurdly.
+float ComputeSurfaceLift(AppState *app, Vector3 pos, Vector3 normal, Vector3 tangent) {
+    float lift = CELL_SURFACE_OFFSET;
+    if (!app->mesh_loaded)
+        return lift;
+
+    Vector3 forward = Vector3CrossProduct(normal, tangent);
+    float hw = app->cell.width * 0.5f, hh = app->cell.height * 0.5f;
+    const float castH = 0.5f; // rays start half a meter above the cell plane
+
+    // 5x5 sample grid over the whole footprint — boundary-only samples miss a
+    // ridge or bump crossing the middle of the cell (the old clipping bug)
+    for (int i = 0; i < 5; i++) {
+        for (int j = 0; j < 5; j++) {
+            float su = (i - 2) * 0.5f, sv = (j - 2) * 0.5f; // -1..1
+            Vector3 p = Vector3Add(pos, Vector3Add(Vector3Scale(tangent, su * hw), Vector3Scale(forward, sv * hh)));
+            Ray ray;
+            ray.position = Vector3Add(p, Vector3Scale(normal, castH));
+            ray.direction = Vector3Scale(normal, -1.0f);
+            RayCollision hit = GetRayCollisionMesh(ray, app->vehicle_mesh, app->vehicle_model.transform);
+            if (!hit.hit)
+                continue; // footprint overhangs the mesh edge here
+            float height = castH - hit.distance; // surface height above the plane at this sample
+            if (height + CELL_SURFACE_OFFSET > lift)
+                lift = height + CELL_SURFACE_OFFSET;
+        }
+    }
+
+    // Cap: needing more than 15mm means the spot is too curved for a flat cell
+    float cap = CELL_SURFACE_OFFSET + 0.015f;
+    return lift < cap ? lift : cap;
+}
+
+// Effective render offset for a cell (older/loaded cells may have no stored lift)
+float CellLift(SolarCell *cell) {
+    return cell->surface_lift > 0 ? cell->surface_lift : CELL_SURFACE_OFFSET;
+}
+
+void RecomputeCellLift(AppState *app, SolarCell *cell) {
+    cell->surface_lift = ComputeSurfaceLift(app, CellGetWorldPosition(app, cell), CellGetWorldNormal(app, cell),
+                                            CellGetWorldTangent(app, cell));
+}
+
+// Tangent (cell width direction) for a newly placed cell: base axis from the
+// world Z reference, rotated about the surface normal by grid rotation plus the
+// per-placement rotation (R key) — so cells follow a rotated snap grid and
+// portrait/landscape orientations can mix in one layout.
+Vector3 PlacementTangent(AppState *app, Vector3 world_normal) {
+    Vector3 ref = {0, 0, 1};
+    Vector3 t = Vector3CrossProduct(ref, world_normal);
+    if (Vector3Length(t) < 0.001f) {
+        ref = (Vector3) {1, 0, 0};
+        t = Vector3CrossProduct(ref, world_normal);
+    }
+    t = Vector3Normalize(t);
+    float rot = (app->snap.grid_rotation + app->snap.place_rotation) * DEG2RAD;
+    if (rot != 0)
+        t = Vector3RotateByAxisAngle(t, world_normal, rot);
+    return t;
+}
+
 int PlaceCellEx(AppState *app, Vector3 world_position, Vector3 world_normal, bool check_overlap) {
     if (app->cell_count >= MAX_CELLS) {
         SetStatus(app, "Maximum cell count reached");
@@ -502,31 +682,23 @@ int PlaceCellEx(AppState *app, Vector3 world_position, Vector3 world_normal, boo
         return -1;
     }
 
-    // Check for overlapping cells (in world space) - skip if check_overlap is false
+    Vector3 world_tangent = PlacementTangent(app, world_normal);
+
+    // Check for overlapping cells (in world space) - skip if check_overlap is false.
+    // Per-axis rectangle test: cells can be non-square, so a radius test would block
+    // legitimate adjacent placement along the short axis.
     if (check_overlap) {
         CellPreset *preset = &app->cell;
-        float minDist = fmaxf(preset->width, preset->height) * MIN_CELL_DISTANCE_FACTOR;
-
+        Vector3 world_forward = Vector3CrossProduct(world_normal, world_tangent);
         for (int i = 0; i < app->cell_count; i++) {
-            Vector3 existingWorldPos = CellGetWorldPosition(app, &app->cells[i]);
-            float dist = Vector3Distance(world_position, existingWorldPos);
-            if (dist < minDist) {
+            Vector3 d = Vector3Subtract(CellGetWorldPosition(app, &app->cells[i]), world_position);
+            if (fabsf(Vector3DotProduct(d, world_tangent)) < preset->width * MIN_CELL_DISTANCE_FACTOR &&
+                fabsf(Vector3DotProduct(d, world_forward)) < preset->height * MIN_CELL_DISTANCE_FACTOR) {
                 SetStatus(app, "Too close to existing cell");
                 return -1;
             }
         }
     }
-
-    // Compute tangent (right vector) in world space
-    // Use a consistent reference direction, but handle the degenerate case
-    Vector3 world_tangent;
-    Vector3 ref = {0, 0, 1};
-    world_tangent = Vector3CrossProduct(ref, world_normal);
-    if (Vector3Length(world_tangent) < 0.001f) {
-        ref = (Vector3) {1, 0, 0};
-        world_tangent = Vector3CrossProduct(ref, world_normal);
-    }
-    world_tangent = Vector3Normalize(world_tangent);
 
     // Convert world coords to local (inverse of mesh transform)
     Matrix invTransform = MatrixInvert(app->vehicle_model.transform);
@@ -551,6 +723,7 @@ int PlaceCellEx(AppState *app, Vector3 world_position, Vector3 world_normal, boo
     cell->has_bypass_diode = false;
     cell->is_shaded = false;
     cell->power_output = 0;
+    cell->surface_lift = ComputeSurfaceLift(app, world_position, world_normal, world_tangent);
 
     app->cell_count++;
 
@@ -627,30 +800,39 @@ int FindCellAtPosition(AppState *app, Vector3 pos, float threshold) {
 
 int FindCellNearRay(AppState *app, Ray ray, float *out_distance) {
     int closest_id = -1;
-    float closest_dist = 1000000.0f;
+    float closest_t = 1000000.0f;
 
     CellPreset *preset = &app->cell;
-    float threshold = fmaxf(preset->width, preset->height) * 0.7f;
 
+    // Exact quad picking: intersect the ray with each cell's plane and test the hit
+    // point against the cell's actual width x height rectangle (cells can be
+    // non-square, so a radius test would grab the neighbor on the short axis).
     for (int i = 0; i < app->cell_count; i++) {
-        // Simple distance from ray to point (use world position)
-        Vector3 cellPos = CellGetWorldPosition(app, &app->cells[i]);
-        Vector3 toCell = Vector3Subtract(cellPos, ray.position);
-        float t = Vector3DotProduct(toCell, ray.direction);
+        SolarCell *cell = &app->cells[i];
+        Vector3 cellPos = CellGetWorldPosition(app, cell);
+        Vector3 normal = CellGetWorldNormal(app, cell);
 
-        if (t > 0) {
-            Vector3 closest = Vector3Add(ray.position, Vector3Scale(ray.direction, t));
-            float dist = Vector3Distance(closest, cellPos);
+        float denom = Vector3DotProduct(ray.direction, normal);
+        if (fabsf(denom) < 1e-6f)
+            continue;
+        float t = Vector3DotProduct(Vector3Subtract(cellPos, ray.position), normal) / denom;
+        if (t <= 0 || t >= closest_t)
+            continue;
 
-            if (dist < threshold && t < closest_dist) {
-                closest_dist = t;
-                closest_id = app->cells[i].id;
-            }
+        Vector3 hit = Vector3Add(ray.position, Vector3Scale(ray.direction, t));
+        Vector3 d = Vector3Subtract(hit, cellPos);
+        Vector3 right = CellGetWorldTangent(app, cell);
+        Vector3 forward = Vector3CrossProduct(normal, right);
+
+        if (fabsf(Vector3DotProduct(d, right)) <= preset->width * 0.5f &&
+            fabsf(Vector3DotProduct(d, forward)) <= preset->height * 0.5f) {
+            closest_t = t;
+            closest_id = cell->id;
         }
     }
 
     if (out_distance)
-        *out_distance = closest_dist;
+        *out_distance = closest_t;
     return closest_id;
 }
 
@@ -746,6 +928,7 @@ void MoveSelectedCells(AppState *app, Vector3 offset) {
     for (int i = 0; i < app->cell_count; i++) {
         if (app->selected_cells[i]) {
             app->cells[i].local_position = Vector3Add(app->cells[i].local_position, localOffset);
+            RecomputeCellLift(app, &app->cells[i]);
         }
     }
 }
@@ -935,7 +1118,10 @@ void ClearAllWiring(AppState *app) {
     app->active_string_id = -1;
     app->sim_run = false;
 
-    SetStatus(app, "Cleared all wiring");
+    // Diodes reference strings by id; without their strings they're dead weight
+    app->bypass_diode_count = 0;
+
+    SetStatus(app, "Cleared all wiring (and bypass diodes)");
 }
 
 //------------------------------------------------------------------------------
@@ -1015,44 +1201,90 @@ void ClearAllBypassDiodes(AppState *app) {
     SetStatus(app, "Cleared all bypass diodes");
 }
 
+static SolarCell *FindCellByOrder(AppState *app, int string_id, int order) {
+    if (order < 0)
+        return NULL;
+    for (int c = 0; c < app->cell_count; c++) {
+        if (app->cells[c].string_id == string_id && app->cells[c].order_in_string == order)
+            return &app->cells[c];
+    }
+    return NULL;
+}
+
+// The electrical junction the diode terminal attaches to: between `cell` and its
+// string neighbor, or just past the cell's outer edge at a string end. This makes
+// the drawn arc span the bypassed segment INCLUSIVE of both endpoint cells.
+static Vector3 BypassJunctionPoint(AppState *app, SolarCell *cell, SolarCell *neighbor, SolarCell *other_side) {
+    Vector3 pos = CellGetWorldPosition(app, cell);
+    if (neighbor) {
+        return Vector3Scale(Vector3Add(pos, CellGetWorldPosition(app, neighbor)), 0.5f);
+    }
+    // String terminal: step just past the cell's outer edge, away from the string
+    Vector3 normal = CellGetWorldNormal(app, cell);
+    Vector3 right = CellGetWorldTangent(app, cell);
+    Vector3 dir = right;
+    if (other_side) {
+        dir = Vector3Subtract(pos, CellGetWorldPosition(app, other_side));
+        dir = Vector3Subtract(dir, Vector3Scale(normal, Vector3DotProduct(dir, normal)));
+        if (Vector3Length(dir) > 0.0001f)
+            dir = Vector3Normalize(dir);
+        else
+            dir = right;
+    }
+    Vector3 forward = Vector3CrossProduct(normal, right);
+    float edge = 0.5f * (fabsf(Vector3DotProduct(dir, right)) * app->cell.width +
+                         fabsf(Vector3DotProduct(dir, forward)) * app->cell.height);
+    return Vector3Add(pos, Vector3Scale(dir, edge));
+}
+
 void DrawBypassDiodes(AppState *app) {
     for (int d = 0; d < app->bypass_diode_count; d++) {
         BypassDiode *diode = &app->bypass_diodes[d];
 
-        // Find start and end cells
-        Vector3 startPos = {0}, endPos = {0};
-        Vector3 startNormal = {0, 1, 0}, endNormal = {0, 1, 0};
-
+        // Find segment endpoint cells (start is the one earlier in string order)
+        SolarCell *sc = NULL, *ec = NULL;
         for (int c = 0; c < app->cell_count; c++) {
-            if (app->cells[c].id == diode->start_cell_id) {
-                startPos = CellGetWorldPosition(app, &app->cells[c]);
-                startNormal = CellGetWorldNormal(app, &app->cells[c]);
-            }
-            if (app->cells[c].id == diode->end_cell_id) {
-                endPos = CellGetWorldPosition(app, &app->cells[c]);
-                endNormal = CellGetWorldNormal(app, &app->cells[c]);
-            }
+            if (app->cells[c].id == diode->start_cell_id)
+                sc = &app->cells[c];
+            if (app->cells[c].id == diode->end_cell_id)
+                ec = &app->cells[c];
         }
+        if (!sc || !ec)
+            continue;
+
+        // Diode terminals sit on the junctions BETWEEN cells: cathode at the +
+        // junction before the segment's first cell, anode at the - junction after
+        // its last cell - the segment is inclusive of both endpoint cells.
+        SolarCell *pred = FindCellByOrder(app, diode->string_id, sc->order_in_string - 1);
+        SolarCell *succ = FindCellByOrder(app, diode->string_id, ec->order_in_string + 1);
+        Vector3 startNormal = CellGetWorldNormal(app, sc);
+        Vector3 endNormal = CellGetWorldNormal(app, ec);
+        Vector3 startPos = BypassJunctionPoint(app, sc, pred, FindCellByOrder(app, diode->string_id, sc->order_in_string + 1));
+        Vector3 endPos = BypassJunctionPoint(app, ec, succ, FindCellByOrder(app, diode->string_id, ec->order_in_string - 1));
 
         // Offset positions above the cells
-        float offset = CELL_SURFACE_OFFSET + 0.01f;
+        float scale = app->bypass_marker_scale;
+        if (scale <= 0)
+            scale = 1.0f;
+        float offset = CELL_SURFACE_OFFSET + 0.01f * scale;
         startPos = Vector3Add(startPos, Vector3Scale(startNormal, offset));
         endPos = Vector3Add(endPos, Vector3Scale(endNormal, offset));
 
         // Draw arc/curve for bypass diode (simple version: draw higher arc)
         Vector3 midPos = Vector3Scale(Vector3Add(startPos, endPos), 0.5f);
         Vector3 avgNormal = Vector3Normalize(Vector3Add(startNormal, endNormal));
-        midPos = Vector3Add(midPos, Vector3Scale(avgNormal, 0.02f)); // Raise midpoint
+        midPos = Vector3Add(midPos, Vector3Scale(avgNormal, 0.02f * scale)); // Raise midpoint
 
-        // Color: green if conducting, orange if not
-        Color diodeColor = diode->is_conducting ? GREEN : ORANGE;
+        // Color: red if conducting (bypassing cells, matches bypass vis mode), dark green if idle
+        Color diodeColor = diode->is_conducting ? RED : (Color){0, 140, 0, 255};
 
-        // Draw two line segments forming an arc
-        DrawLine3D(startPos, midPos, diodeColor);
-        DrawLine3D(midPos, endPos, diodeColor);
+        // Thick arc (cylinders scale with the marker size; plain lines are 1px)
+        float r = 0.0012f * scale;
+        DrawCylinderEx(startPos, midPos, r, r, 6, diodeColor);
+        DrawCylinderEx(midPos, endPos, r, r, 6, diodeColor);
 
-        // Draw small circle at midpoint to indicate diode
-        DrawSphere(midPos, 0.003f, diodeColor);
+        // Diode body at the midpoint
+        DrawSphere(midPos, 0.004f * scale, diodeColor);
     }
 }
 
@@ -1464,6 +1696,7 @@ void DeleteModule(AppState *app, int module_index) {
 void InitSnap(AppState *app) {
     app->snap.grid_snap_enabled = false;
     app->snap.cell_gap = 0.002f; // 2mm between cells
+    app->snap.cell_gap_v = 0.002f;
     app->snap.align_to_surface = true;
     app->snap.show_grid = false;
 
@@ -1471,19 +1704,32 @@ void InitSnap(AppState *app) {
     app->snap.grid_origin = (Vector3){0, 0, 0};
     app->snap.grid_normal = (Vector3){0, 1, 0};
     app->snap.grid_rotation = 0.0f;
+    app->snap.place_rotation = 0.0f;
     app->snap.setting_grid_origin = false;
     app->snap.grid_configured = false;
     app->snap.lock_to_centerline = false;
     app->snap.centerline_axis = 0; // X is the car's width by default
 }
 
+// Grid pitch (cell footprint + gap) along grid tangent1/tangent2. Honors the
+// R-key placement rotation: rotated cells put their width along tangent2, so
+// snapping, the drawn grid, and auto-layout must all swap together.
+void GridPitch(AppState *app, float *pitchU, float *pitchV) {
+    *pitchU = app->cell.width + app->snap.cell_gap;
+    *pitchV = app->cell.height + app->snap.cell_gap_v;
+    if (app->snap.place_rotation != 0) {
+        float tmp = *pitchU;
+        *pitchU = *pitchV;
+        *pitchV = tmp;
+    }
+}
+
 Vector3 ApplyGridSnap(AppState *app, Vector3 position) {
     if (!app->snap.grid_snap_enabled)
         return position;
 
-    // Rectangular pitch: cell footprint plus gap (cell width lies along tangent1, height along tangent2)
-    float pitchU = app->cell.width + app->snap.cell_gap;
-    float pitchV = app->cell.height + app->snap.cell_gap;
+    float pitchU, pitchV;
+    GridPitch(app, &pitchU, &pitchV);
     if (pitchU <= 0 || pitchV <= 0)
         return position;
 
@@ -1537,6 +1783,20 @@ Vector3 ApplyGridSnap(AppState *app, Vector3 position) {
     return snapped;
 }
 
+// Surface normal directly below p. Grid snap can move a cell up to a full pitch
+// from the hovered point, so the hover triangle's normal is wrong on a curved
+// shell — placing with it tilts the cell into the surface (clipping). Only
+// meaningful when snap moved the point (snap already raycasts down for height).
+static Vector3 SnappedSurfaceNormal(AppState *app, Vector3 p, Vector3 fallback) {
+    if (!app->snap.grid_snap_enabled || !app->mesh_loaded)
+        return fallback;
+    Ray down;
+    down.position = (Vector3) {p.x, app->mesh_bounds.max.y + 1.0f, p.z};
+    down.direction = (Vector3) {0, -1, 0};
+    RayCollision rc = GetRayCollisionMesh(down, app->vehicle_mesh, app->vehicle_model.transform);
+    return rc.hit ? rc.normal : fallback;
+}
+
 // Snap a candidate grid-origin point onto the car's centerline (X=0 or Z=0
 // depending on snap.centerline_axis) by zeroing the cross-axis and re-raycasting
 // straight down to recover the mesh point + normal. Returns true if the
@@ -1564,12 +1824,54 @@ static bool ProjectToCenterline(AppState *app, Vector3 *point, Vector3 *normal) 
     return true;
 }
 
+// When the user clicks near an existing cell while setting the grid origin,
+// snap the origin onto that cell's grid-slot corner (cell edge + half gap).
+// Grid lines pass through the origin, so a re-anchored or R-rotated grid then
+// lines up gap-perfect against the already-placed block instead of landing at
+// an arbitrary click offset. Skipped under centerline lock (they'd fight).
+static bool SnapOriginToCellGrid(AppState *app, Vector3 *point) {
+    if (app->snap.lock_to_centerline || app->cell_count == 0)
+        return false;
+
+    float reach = app->cell.width + app->cell.height; // ~1 cell away: farther clicks mean "no alignment"
+    int best = -1;
+    float bestD = reach;
+    for (int i = 0; i < app->cell_count; i++) {
+        Vector3 d = Vector3Subtract(CellGetWorldPosition(app, &app->cells[i]), *point);
+        float dist = sqrtf(d.x * d.x + d.z * d.z); // plan view; the grid is horizontal
+        if (dist < bestD) {
+            bestD = dist;
+            best = i;
+        }
+    }
+    if (best < 0)
+        return false;
+
+    SolarCell *cell = &app->cells[best];
+    Vector3 C = CellGetWorldPosition(app, cell);
+    Vector3 t1, t2;
+    WireGridBasis(app, &t1, &t2);
+
+    // The cell's grid slot depends on its own orientation (mixed-rotation layouts)
+    bool widthAlongU = fabsf(Vector3DotProduct(CellGetWorldTangent(app, cell), t1)) >= 0.707f;
+    float slotU = widthAlongU ? app->cell.width + app->snap.cell_gap : app->cell.height + app->snap.cell_gap_v;
+    float slotV = widthAlongU ? app->cell.height + app->snap.cell_gap_v : app->cell.width + app->snap.cell_gap;
+
+    Vector3 rel = Vector3Subtract(*point, C);
+    float su = Vector3DotProduct(rel, t1) >= 0 ? 1.0f : -1.0f;
+    float sv = Vector3DotProduct(rel, t2) >= 0 ? 1.0f : -1.0f;
+    Vector3 corner = Vector3Add(C, Vector3Add(Vector3Scale(t1, su * slotU * 0.5f), Vector3Scale(t2, sv * slotV * 0.5f)));
+    point->x = corner.x;
+    point->z = corner.z;
+    return true;
+}
+
 void DrawSnapGrid(AppState *app) {
     if (!app->mesh_loaded)
         return;
 
-    float pitchU = app->cell.width + app->snap.cell_gap;
-    float pitchV = app->cell.height + app->snap.cell_gap;
+    float pitchU, pitchV;
+    GridPitch(app, &pitchU, &pitchV);
     if (pitchU <= 0 || pitchV <= 0)
         return;
 
@@ -1587,9 +1889,10 @@ void DrawSnapGrid(AppState *app) {
             if (hit.hit && hit.normal.y > 0.1f) {
                 origin = hit.point;
                 normal = hit.normal;
-                // Mirror the centerline lock on the preview so the user sees
-                // exactly where the click will land.
+                // Mirror the centerline lock and cell alignment on the preview
+                // so the user sees exactly where the click will land.
                 ProjectToCenterline(app, &origin, &normal);
+                SnapOriginToCellGrid(app, &origin);
                 // Force horizontal preview (matches click behavior).
                 normal = (Vector3){0, 1, 0};
                 isPreview = true;
@@ -1623,14 +1926,10 @@ void DrawSnapGrid(AppState *app) {
     tangent1 = rotT1;
     tangent2 = rotT2;
 
-    // Grid extent: ±20 cells in each direction
-    int gridExtent = 20;
-    int maxLines = 50;
-
-    // Limit lines for performance
-    if (gridExtent * 2 > maxLines) {
-        gridExtent = maxLines / 2;
-    }
+    // Grid extent: 5 m end-to-end on each axis regardless of cell pitch
+    float halfSpan = 2.5f;
+    int uExtent = (int)ceilf(halfSpan / pitchU);
+    int vExtent = (int)ceilf(halfSpan / pitchV);
 
     // Use different colors for preview vs actual grid
     Color gridColor, originColor;
@@ -1649,10 +1948,10 @@ void DrawSnapGrid(AppState *app) {
     rlDisableDepthTest();
 
     // Draw grid lines along tangent1 direction (varying tangent2)
-    for (int i = -gridExtent; i <= gridExtent; i++) {
+    for (int i = -vExtent; i <= vExtent; i++) {
         Vector3 offset = Vector3Scale(tangent2, i * pitchV);
-        Vector3 start = Vector3Add(origin, Vector3Add(offset, Vector3Scale(tangent1, -gridExtent * pitchU)));
-        Vector3 end = Vector3Add(origin, Vector3Add(offset, Vector3Scale(tangent1, gridExtent * pitchU)));
+        Vector3 start = Vector3Add(origin, Vector3Add(offset, Vector3Scale(tangent1, -uExtent * pitchU)));
+        Vector3 end = Vector3Add(origin, Vector3Add(offset, Vector3Scale(tangent1, uExtent * pitchU)));
 
         // Lift above surface along normal direction
         start = Vector3Add(start, Vector3Scale(normal, liftHeight));
@@ -1667,10 +1966,10 @@ void DrawSnapGrid(AppState *app) {
     }
 
     // Draw grid lines along tangent2 direction (varying tangent1)
-    for (int i = -gridExtent; i <= gridExtent; i++) {
+    for (int i = -uExtent; i <= uExtent; i++) {
         Vector3 offset = Vector3Scale(tangent1, i * pitchU);
-        Vector3 start = Vector3Add(origin, Vector3Add(offset, Vector3Scale(tangent2, -gridExtent * pitchV)));
-        Vector3 end = Vector3Add(origin, Vector3Add(offset, Vector3Scale(tangent2, gridExtent * pitchV)));
+        Vector3 start = Vector3Add(origin, Vector3Add(offset, Vector3Scale(tangent2, -vExtent * pitchV)));
+        Vector3 end = Vector3Add(origin, Vector3Add(offset, Vector3Scale(tangent2, vExtent * pitchV)));
 
         // Lift above surface along normal direction
         start = Vector3Add(start, Vector3Scale(normal, liftHeight));
@@ -1703,7 +2002,9 @@ Vector3 CalculateSunDirection(SimSettings *s, float *out_alt, float *out_az) {
     lat = Clampf(lat, -89.0f * DEG2RAD, 89.0f * DEG2RAD);
 
     // Day of year (approximate)
-    int doy = (s->month - 1) * 30 + s->day;
+    static const int days_before_month[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    int mi = s->month < 1 ? 0 : (s->month > 12 ? 11 : s->month - 1);
+    int doy = days_before_month[mi] + s->day;
     doy = (doy < 1) ? 1 : (doy > 365) ? 365 : doy;
 
     // Fractional year (gamma) for equation of time and declination
@@ -1770,6 +2071,14 @@ Vector3 CalculateSunDirection(SimSettings *s, float *out_alt, float *out_az) {
 
     Vector3 dir = {cosf(alt_rad) * sinf(az_rad), sinf(alt_rad), -cosf(alt_rad) * cosf(az_rad)};
 
+    // Rotate the compass-frame sun into the car frame (mesh nose = -Z, so
+    // heading is where the nose points: 0 N, 90 E, 180 S). Same rotation the
+    // time sim applies per heading sample; its full-circle average is unchanged.
+    float h = s->heading * DEG2RAD;
+    if (h != 0) {
+        dir = (Vector3) {dir.x * cosf(-h) - dir.z * sinf(-h), dir.y, dir.x * sinf(-h) + dir.z * cosf(-h)};
+    }
+
     return Vector3Normalize(dir);
 }
 bool CheckCellShading(AppState *app, SolarCell *cell, Vector3 sun_dir) {
@@ -1785,10 +2094,11 @@ bool CheckCellShading(AppState *app, SolarCell *cell, Vector3 sun_dir) {
     ray.position = Vector3Add(worldPos, Vector3Scale(worldNormal, 0.01f));
     ray.direction = sun_dir;
 
-    // Check collision with mesh
+    // Check collision with mesh (distance filter rejects grazing self-hits,
+    // matching the time sim and auto-wire sampler)
     RayCollision hit = GetRayCollisionMesh(ray, app->vehicle_mesh, app->vehicle_model.transform);
 
-    return hit.hit;
+    return hit.hit && hit.distance > 0.02f;
 }
 
 float CalculateCellPower(AppState *app, SolarCell *cell, Vector3 sun_dir, CellPreset *preset, float irradiance) {
@@ -1825,6 +2135,7 @@ void RunStaticSimulation(AppState *app) {
 
     // Reset results
     app->sim_results.total_power = 0;
+    app->sim_results.net_power = 0;
     app->sim_results.shaded_count = 0;
 
     // Reset string data
@@ -1888,17 +2199,15 @@ void RunStaticSimulation(AppState *app) {
                 if (app->cells[c].string_id == str->id && app->cells[c].order_in_string == order) {
                     SolarCell *cell = &app->cells[c];
 
-                    float irradiance_ratio = 0;
-                    if (!cell->is_shaded) {
-                        Vector3 worldNormal = CellGetWorldNormal(app, cell);
-                        float cosAngle = Vector3DotProduct(worldNormal, app->sim_results.sun_direction);
-                        cosAngle = fmaxf(0.0f, cosAngle);
-                        irradiance_ratio = (app->sim_settings.irradiance / 1000.0f) * cosAngle;
-                    }
+                    Vector3 worldNormal = CellGetWorldNormal(app, cell);
+                    float cosAngle = Vector3DotProduct(worldNormal, app->sim_results.sun_direction);
+                    float poa = ComputeCellIrradiance(app->sim_settings.irradiance, app->sim_results.sun_altitude,
+                                                     cosAngle, cell->is_shaded, worldNormal.y);
+                    float cell_temp = CellTempFromIrradiance(app->sim_settings.ambient_temp, poa);
 
                     IVTrace_CreateCellTrace(&cell_traces[string_cell_count],
                                             preset->voc, preset->isc, preset->n_ideal,
-                                            preset->series_r, irradiance_ratio);
+                                            preset->series_r, poa / 1000.0f, cell_temp);
 
                     order_to_idx[order] = string_cell_count;
                     cell_indices[string_cell_count] = c;
@@ -1958,6 +2267,14 @@ void RunStaticSimulation(AppState *app) {
         str->string_voltage = sim_result.voltage;
         str->bypassed_count = sim_result.cells_bypassed;
 
+        // Per-string MPPT conversion into the battery (operating point re-picked
+        // net of converter efficiency - can differ from the gross MPP)
+        float opV = 0, opEff = 1.0f;
+        str->net_power = MpptNetPower(app->sim_settings.mppt_type, app->sim_settings.battery_voltage,
+                                      app->sim_settings.mppt_vin_min, &sim_result.iv_trace, &opV, NULL, &opEff);
+        str->boost_ratio = (opV > 0.1f) ? app->sim_settings.battery_voltage / opV : 0;
+        str->mppt_eff = opEff;
+
         // Determine cell bypass state (smallest segment wins for nested bypasses)
         int seg_sizes[STRING_SIM_MAX_SEGMENTS];
         for (int seg = 0; seg < n_segments; seg++) {
@@ -2009,6 +2326,7 @@ void RunStaticSimulation(AppState *app) {
 
         str->power_ideal = string_cell_count * preset->vmp * preset->imp;
         total_string_power += sim_result.power_out;
+        app->sim_results.net_power += str->net_power;
     }
 
     // Add power from unwired cells (they contribute individually)
@@ -2034,6 +2352,11 @@ void RunStaticSimulation(AppState *app) {
         for (int s = 0; s < app->string_count; s++) {
             total_bypassed += app->strings[s].bypassed_count;
         }
+        if (app->sim_settings.mppt_type != MPPT_NONE) {
+            SetStatus(app, "Simulation: %.1fW array, %.1fW into battery (%.1f%% shaded, %d bypassed)",
+                      app->sim_results.total_power, app->sim_results.net_power, app->sim_results.shaded_percentage,
+                      total_bypassed);
+        } else
         SetStatus(app, "Simulation: %.1fW (%.1f%% shaded, %d bypassed)",
                   app->sim_results.total_power, app->sim_results.shaded_percentage, total_bypassed);
     } else {
@@ -2084,13 +2407,6 @@ void RunTimeSimulationAnimated(AppState *app) {
         float altitude, azimuth;
         Vector3 sun_dir = CalculateSunDirection(&app->sim_settings, &altitude, &azimuth);
 
-        float effective_irradiance = 0.0f;
-        if (altitude > 0.0f) {
-            float sin_alt = sinf(altitude * DEG2RAD);
-            float air_mass = 1.0f / fmaxf(sin_alt, 0.01f);
-            float atmospheric_factor = powf(0.7f, powf(air_mass, 0.678f));
-            effective_irradiance = app->sim_settings.irradiance * atmospheric_factor;
-        }
         // Store for visualization
         app->sim_results.sun_altitude = altitude;
         app->sim_results.sun_azimuth = azimuth;
@@ -2145,64 +2461,83 @@ void RunTimeSimulationAnimated(AppState *app) {
                 float facing = Vector3DotProduct(norm, rotated_sun);
 
                 if (facing <= 0) {
-                    shaded_samples++;
                     cell->is_shaded = true;
-                    cell->current_output = 0;
-                    cell_irradiance_ratio[c] = 0;
-                    continue;
+                } else {
+                    // Occlusion check
+                    Ray ray = {Vector3Add(pos, Vector3Scale(norm, 0.01f)), rotated_sun};
+                    RayCollision hit = GetRayCollisionMesh(ray, app->vehicle_mesh, app->vehicle_model.transform);
+                    cell->is_shaded = (hit.hit && hit.distance > 0.02f);
                 }
-
-                // Occlusion check
-                Ray ray = {Vector3Add(pos, Vector3Scale(norm, 0.01f)), rotated_sun};
-                RayCollision hit = GetRayCollisionMesh(ray, app->vehicle_mesh, app->vehicle_model.transform);
-
-                if (hit.hit && hit.distance > 0.02f) {
+                if (cell->is_shaded)
                     shaded_samples++;
-                    cell->is_shaded = true;
-                    cell->current_output = 0;
-                    cell_irradiance_ratio[c] = 0;
-                    continue;
-                }
 
-                cell->is_shaded = false;
-                cell_irradiance_ratio[c] = (effective_irradiance / 1000.0f) * facing;
+                // Shared irradiance model: shaded cells keep the diffuse component
+                float poa = ComputeCellIrradiance(app->sim_settings.irradiance, altitude, facing, cell->is_shaded,
+                                                  norm.y);
+                cell_irradiance_ratio[c] = poa / 1000.0f;
                 cell->current_output = preset->isc * cell_irradiance_ratio[c];
             }
 
-            // Second pass: calculate string power using IV trace model
+            // Second pass: calculate string power using IV trace model with the
+            // real segment bypass diodes (same electrical model as the static sim)
             for (int s = 0; s < app->string_count; s++) {
                 CellString *str = &app->strings[s];
                 if (str->cell_count == 0) continue;
 
-                // Create IV traces for each cell in the string
+                // IV traces ordered by wiring order (segments are order-indexed)
                 IVTrace cell_traces[MAX_CELLS_PER_STRING];
-                bool has_bypass[MAX_CELLS_PER_STRING];
                 int cell_indices[MAX_CELLS_PER_STRING];
                 int string_cell_count = 0;
 
-                for (int c = 0; c < app->cell_count && string_cell_count < str->cell_count; c++) {
-                    if (app->cells[c].string_id == str->id) {
-                        IVTrace_CreateCellTrace(&cell_traces[string_cell_count],
-                                                preset->voc, preset->isc, preset->n_ideal,
-                                                preset->series_r, cell_irradiance_ratio[c]);
-                        has_bypass[string_cell_count] = app->cells[c].has_bypass_diode;
-                        cell_indices[string_cell_count] = c;
-                        string_cell_count++;
+                for (int order = 0; order < str->cell_count; order++) {
+                    for (int c = 0; c < app->cell_count; c++) {
+                        if (app->cells[c].string_id == str->id && app->cells[c].order_in_string == order) {
+                            float poa1000 = cell_irradiance_ratio[c] * 1000.0f;
+                            IVTrace_CreateCellTrace(&cell_traces[string_cell_count],
+                                                    preset->voc, preset->isc, preset->n_ideal, preset->series_r,
+                                                    cell_irradiance_ratio[c],
+                                                    CellTempFromIrradiance(app->sim_settings.ambient_temp, poa1000));
+                            cell_indices[string_cell_count] = c;
+                            string_cell_count++;
+                            break;
+                        }
                     }
                 }
 
-                // Calculate string IV and find MPP
+                // Segment bypass diodes on this string
+                SegmentBypass segments[STRING_SIM_MAX_SEGMENTS];
+                int n_segments = 0;
+                for (int d = 0; d < app->bypass_diode_count && n_segments < STRING_SIM_MAX_SEGMENTS; d++) {
+                    BypassDiode *diode = &app->bypass_diodes[d];
+                    if (diode->string_id != str->id) continue;
+                    int start_order = -1, end_order = -1;
+                    for (int c = 0; c < app->cell_count; c++) {
+                        if (app->cells[c].id == diode->start_cell_id) start_order = app->cells[c].order_in_string;
+                        if (app->cells[c].id == diode->end_cell_id) end_order = app->cells[c].order_in_string;
+                    }
+                    if (start_order >= 0 && end_order >= 0 && start_order < string_cell_count &&
+                        end_order < string_cell_count) {
+                        segments[n_segments].start_idx = start_order < end_order ? start_order : end_order;
+                        segments[n_segments].end_idx = start_order > end_order ? start_order : end_order;
+                        segments[n_segments].v_drop = preset->bypass_v_drop;
+                        n_segments++;
+                    }
+                }
+
                 StringSimResult sim_result;
-                StringSim_CalcStringIV(cell_traces, string_cell_count,
-                                       preset->bypass_v_drop, has_bypass, &sim_result);
+                StringSim_CalcStringIVSegments(cell_traces, string_cell_count, segments, n_segments, &sim_result,
+                                               NULL);
 
-                instant_power += sim_result.power_out;
+                // Net of the per-string MPPT converter (consistent with static sim)
+                float string_net = MpptNetPower(app->sim_settings.mppt_type, app->sim_settings.battery_voltage,
+                                                app->sim_settings.mppt_vin_min, &sim_result.iv_trace, NULL, NULL, NULL);
+                instant_power += string_net;
 
-                // Update cell power outputs based on string operating point
+                // Update cell power outputs based on the gross string operating point
                 for (int i = 0; i < string_cell_count; i++) {
                     int c = cell_indices[i];
-                    if (sim_result.current >= cell_traces[i].Isc && has_bypass[i]) {
-                        app->cells[c].power_output = sim_result.current * (-preset->bypass_v_drop);
+                    if (sim_result.current >= cell_traces[i].Isc) {
+                        app->cells[c].power_output = 0; // bypassed or current-limited
                     } else {
                         float v = IVTrace_InterpV(&cell_traces[i], sim_result.current);
                         app->cells[c].power_output = sim_result.current * v;
@@ -2215,9 +2550,8 @@ void RunTimeSimulationAnimated(AppState *app) {
             for (int c = 0; c < app->cell_count; c++) {
                 if (app->cells[c].string_id < 0 && !app->cells[c].is_shaded) {
                     float area = preset->width * preset->height;
-                    float power_w = effective_irradiance * area * cell_irradiance_ratio[c] * preset->efficiency / (effective_irradiance / 1000.0f);
-                    // Simplified: power = irradiance * area * cos(angle) * efficiency
-                    power_w = cell_irradiance_ratio[c] * 1000.0f * area * preset->efficiency;
+                    // Simplified: power = POA irradiance * area * efficiency
+                    float power_w = cell_irradiance_ratio[c] * 1000.0f * area * preset->efficiency;
                     instant_power += power_w;
                     app->cells[c].power_output = power_w;
                     cell_power_this_timestep[c] += power_w;
@@ -2364,8 +2698,26 @@ void AppUpdate(AppState *app) {
         CameraSetOrthographic(&app->cam, !app->cam.is_orthographic);
     }
 
-    if (IsKeyPressed(KEY_R)) {
-        CameraReset(&app->cam, app->mesh_bounds);
+    if (IsKeyPressed(KEY_R) && !app->gui_text_editing) {
+        if (app->mode == MODE_CELL_PLACEMENT) {
+            // R rotates instead of resetting the camera in placement mode:
+            // selected cells rotate in place, otherwise the placement ghost toggles 0/90
+            if (app->selected_count > 0) {
+                for (int i = 0; i < app->cell_count; i++) {
+                    if (app->selected_cells[i]) {
+                        SolarCell *c = &app->cells[i];
+                        c->local_tangent = Vector3RotateByAxisAngle(c->local_tangent, c->local_normal, 90 * DEG2RAD);
+                        RecomputeCellLift(app, c);
+                    }
+                }
+                SetStatus(app, "Rotated %d selected cells 90 deg", app->selected_count);
+            } else {
+                app->snap.place_rotation = (app->snap.place_rotation == 0) ? 90.0f : 0.0f;
+                SetStatus(app, "Cell rotation: %.0f deg", app->snap.place_rotation);
+            }
+        } else {
+            CameraReset(&app->cam, app->mesh_bounds);
+        }
     }
 
     if (IsKeyPressed(KEY_S) && !IsKeyDown(KEY_LEFT_CONTROL)) {
@@ -2454,13 +2806,16 @@ void AppUpdate(AppState *app) {
                     Vector3 point = hit.point;
                     Vector3 normal = hit.normal;
                     bool snapped = ProjectToCenterline(app, &point, &normal);
+                    bool aligned = SnapOriginToCellGrid(app, &point);
                     app->snap.grid_origin = point;
                     // Grid is always horizontal (xy-plane in Fusion / xz-plane in raylib),
                     // not tangent to the body — tangency makes Fusion import fiddly.
                     app->snap.grid_normal = (Vector3){0, 1, 0};
                     app->snap.setting_grid_origin = false;
                     app->snap.grid_configured = true;
-                    if (app->snap.lock_to_centerline && snapped) {
+                    if (aligned) {
+                        SetStatus(app, "Grid origin aligned to existing cells at (%.2f, %.2f)", point.x, point.z);
+                    } else if (app->snap.lock_to_centerline && snapped) {
                         SetStatus(app, "Grid origin set at (%.2f, %.2f, %.2f) [centerline]",
                                   point.x, point.y, point.z);
                     } else if (app->snap.lock_to_centerline) {
@@ -2493,7 +2848,7 @@ void AppUpdate(AppState *app) {
                         RayCollision hit = GetRayCollisionMesh(ray, app->vehicle_mesh, app->vehicle_model.transform);
                         if (hit.hit) {
                             Vector3 snapPos = ApplyGridSnap(app, hit.point);
-                            PlaceCellEx(app, snapPos, hit.normal, false);
+                            PlaceCellEx(app, snapPos, SnappedSurfaceNormal(app, snapPos, hit.normal), false);
                         }
                     }
                 }
@@ -2590,11 +2945,11 @@ void DrawCell(AppState *app, SolarCell *cell) {
                 break;
 
             case VIS_MODE_BYPASS:
-                // Highlight bypassed cells
+                // Highlight bypass status
                 if (cell->is_bypassed) {
-                    color = (Color){255, 100, 100, 230}; // Red for bypassed
+                    color = (Color){255, 100, 100, 230}; // Red: diode conducting, cell bypassed
                 } else if (cell->is_shaded) {
-                    color = COLOR_CELL_SHADED;
+                    color = (Color){255, 165, 0, 230}; // Orange: shaded but NOT bypassed - drags the string
                 } else if (cell->string_id >= 0) {
                     color = (Color){100, 200, 100, 230}; // Green for active in string
                 } else {
@@ -2645,7 +3000,7 @@ void DrawCell(AppState *app, SolarCell *cell) {
     // Draw cell as a quad (use world coordinates)
     Vector3 worldPos = CellGetWorldPosition(app, cell);
     Vector3 worldNormal = CellGetWorldNormal(app, cell);
-    Vector3 pos = Vector3Add(worldPos, Vector3Scale(worldNormal, CELL_SURFACE_OFFSET));
+    Vector3 pos = Vector3Add(worldPos, Vector3Scale(worldNormal, CellLift(cell)));
 
     // Get the stored tangent transformed to world space
     Vector3 right = CellGetWorldTangent(app, cell);
@@ -2673,6 +3028,13 @@ void DrawCell(AppState *app, SolarCell *cell) {
     DrawLine3D(p2, p3, outline);
     DrawLine3D(p3, p4, outline);
     DrawLine3D(p4, p1, outline);
+
+    // Unmissable X across cells currently being bypassed (bypass vis mode)
+    if (app->sim_run && app->vis_mode == VIS_MODE_BYPASS && cell->is_bypassed) {
+        Color xc = (Color){160, 0, 0, 255};
+        DrawLine3D(p1, p3, xc);
+        DrawLine3D(p2, p4, xc);
+    }
 }
 void DrawWiring(AppState *app) {
     for (int s = 0; s < app->string_count; s++) {
@@ -2689,7 +3051,7 @@ void DrawWiring(AppState *app) {
                 if (app->cells[c].string_id == str->id && app->cells[c].order_in_string == i) {
                     Vector3 worldPos = CellGetWorldPosition(app, &app->cells[c]);
                     Vector3 worldNormal = CellGetWorldNormal(app, &app->cells[c]);
-                    positions[i] = Vector3Add(worldPos, Vector3Scale(worldNormal, CELL_SURFACE_OFFSET + 0.001f));
+                    positions[i] = Vector3Add(worldPos, Vector3Scale(worldNormal, CellLift(&app->cells[c]) + 0.001f));
                     break;
                 }
             }
@@ -2698,6 +3060,97 @@ void DrawWiring(AppState *app) {
         // Draw lines (black for visibility)
         for (int i = 0; i < str->cell_count - 1; i++) {
             DrawLine3D(positions[i], positions[i + 1], BLACK);
+        }
+
+        // Terminals: string runs positive (red) -> negative (black)
+        DrawSphere(positions[0], 0.01f, RED);
+        DrawSphere(positions[str->cell_count - 1], 0.01f, BLACK);
+    }
+}
+
+// Draw a small "+" or "-" glyph lying in the cell plane at markerPos.
+static void DrawPolarityGlyph(Vector3 markerPos, Vector3 dir, Vector3 normal, bool positive, Color color) {
+    float half = 0.006f; // 12mm glyph
+    Vector3 a = Vector3Scale(dir, half);
+    Vector3 b = Vector3Scale(Vector3Normalize(Vector3CrossProduct(normal, dir)), half);
+    DrawLine3D(Vector3Subtract(markerPos, b), Vector3Add(markerPos, b), color);
+    if (positive)
+        DrawLine3D(Vector3Subtract(markerPos, a), Vector3Add(markerPos, a), color);
+}
+
+// Cell polarity along the electrical path: each cell's "+" edge faces the previous
+// cell (toward the string's positive terminal), "-" faces the next. Adjacent cells
+// therefore meet - against + , which is what makes the serpentine's straight
+// interconnects and 180-degree turns physically buildable. Markers only appear when
+// the camera is close so they never dominate the view.
+void DrawCellPolarityMarkers(AppState *app) {
+    for (int s = 0; s < app->string_count; s++) {
+        CellString *str = &app->strings[s];
+        for (int i = 0; i < str->cell_count; i++) {
+            SolarCell *cell = NULL;
+            for (int c = 0; c < app->cell_count; c++) {
+                if (app->cells[c].string_id == str->id && app->cells[c].order_in_string == i) {
+                    cell = &app->cells[c];
+                    break;
+                }
+            }
+            if (!cell)
+                continue;
+
+            Vector3 pos = CellGetWorldPosition(app, cell);
+            if (Vector3Distance(app->cam.camera.position, pos) > 1.5f)
+                continue; // only readable up close
+
+            Vector3 normal = CellGetWorldNormal(app, cell);
+            pos = Vector3Add(pos, Vector3Scale(normal, CellLift(cell) + 0.002f));
+            Vector3 right = CellGetWorldTangent(app, cell);
+            Vector3 forward = Vector3CrossProduct(normal, right);
+
+            // Direction toward a neighbor, projected into the cell plane
+            for (int which = 0; which < 2; which++) {
+                bool positive = (which == 0);
+                int nbr = positive ? i - 1 : i + 1;
+                Vector3 dir;
+                if (nbr >= 0 && nbr < str->cell_count) {
+                    SolarCell *ncell = NULL;
+                    for (int c = 0; c < app->cell_count; c++) {
+                        if (app->cells[c].string_id == str->id && app->cells[c].order_in_string == nbr) {
+                            ncell = &app->cells[c];
+                            break;
+                        }
+                    }
+                    if (!ncell)
+                        continue;
+                    dir = Vector3Subtract(CellGetWorldPosition(app, ncell), CellGetWorldPosition(app, cell));
+                } else {
+                    // Terminal end: face outward, away from the lone neighbor
+                    int other = positive ? i + 1 : i - 1;
+                    if (other < 0 || other >= str->cell_count)
+                        dir = positive ? Vector3Scale(right, -1) : right;
+                    else {
+                        SolarCell *ocell = NULL;
+                        for (int c = 0; c < app->cell_count; c++) {
+                            if (app->cells[c].string_id == str->id && app->cells[c].order_in_string == other) {
+                                ocell = &app->cells[c];
+                                break;
+                            }
+                        }
+                        if (!ocell)
+                            continue;
+                        dir = Vector3Subtract(CellGetWorldPosition(app, cell), CellGetWorldPosition(app, ocell));
+                    }
+                }
+                dir = Vector3Subtract(dir, Vector3Scale(normal, Vector3DotProduct(dir, normal)));
+                if (Vector3Length(dir) < 0.0001f)
+                    continue;
+                dir = Vector3Normalize(dir);
+
+                // Push the glyph toward that edge of the cell
+                float edge = 0.5f * (fabsf(Vector3DotProduct(dir, right)) * app->cell.width +
+                                     fabsf(Vector3DotProduct(dir, forward)) * app->cell.height);
+                Vector3 markerPos = Vector3Add(pos, Vector3Scale(dir, edge * 0.7f));
+                DrawPolarityGlyph(markerPos, dir, normal, positive, positive ? MAROON : BLACK);
+            }
         }
     }
 }
@@ -2716,7 +3169,7 @@ void DrawCellSelectionHighlights(AppState *app) {
         SolarCell *cell = &app->cells[i];
         Vector3 worldPos = CellGetWorldPosition(app, cell);
         Vector3 worldNormal = CellGetWorldNormal(app, cell);
-        Vector3 pos = Vector3Add(worldPos, Vector3Scale(worldNormal, CELL_SURFACE_OFFSET + 0.001f));
+        Vector3 pos = Vector3Add(worldPos, Vector3Scale(worldNormal, CellLift(cell) + 0.001f));
 
         Vector3 right = CellGetWorldTangent(app, cell);
         Vector3 forward = Vector3CrossProduct(worldNormal, right);
@@ -2760,7 +3213,7 @@ void DrawMovePreview(AppState *app) {
         Vector3 worldPos = CellGetWorldPosition(app, cell);
         Vector3 newPos = Vector3Add(worldPos, offset);
         Vector3 worldNormal = CellGetWorldNormal(app, cell);
-        Vector3 pos = Vector3Add(newPos, Vector3Scale(worldNormal, CELL_SURFACE_OFFSET));
+        Vector3 pos = Vector3Add(newPos, Vector3Scale(worldNormal, CellLift(cell) + 0.001f));
 
         Vector3 right = CellGetWorldTangent(app, cell);
         Vector3 forward = Vector3CrossProduct(worldNormal, right);
@@ -3084,6 +3537,7 @@ void RunGroupCellSelect(AppState *app) {
         // Draw wiring
         DrawWiring(app);
         DrawBypassDiodes(app);
+        DrawCellPolarityMarkers(app);
 
         EndMode3D();
         EndScissorMode();
@@ -3192,6 +3646,7 @@ void AppDraw(AppState *app) {
     // Draw wiring
     DrawWiring(app);
     DrawBypassDiodes(app);
+    DrawCellPolarityMarkers(app);
 
     // Draw sun indicator
     DrawSunIndicator(app);
@@ -3205,19 +3660,18 @@ void AppDraw(AppState *app) {
             RayCollision hit = GetRayCollisionMesh(ray, app->vehicle_mesh, app->vehicle_model.transform);
             if (hit.hit && hit.normal.y > 0.1f) {  // Only on upward-facing surfaces
                 CellPreset *preset = &app->cell;
-                // Apply grid snap to ghost position
+                // Apply grid snap to ghost position; normal must come from the
+                // snapped point, not the hover point (matches PlaceCell)
                 Vector3 snapPos = ApplyGridSnap(app, hit.point);
-                Vector3 pos = Vector3Add(snapPos, Vector3Scale(hit.normal, CELL_SURFACE_OFFSET));
+                Vector3 snapNormal = SnappedSurfaceNormal(app, snapPos, hit.normal);
 
-                // Calculate tangent exactly like PlaceCell does
-                Vector3 ref = {0, 0, 1};
-                Vector3 right = Vector3CrossProduct(ref, hit.normal);
-                if (Vector3Length(right) < 0.001f) {
-                    ref = (Vector3){1, 0, 0};
-                    right = Vector3CrossProduct(ref, hit.normal);
-                }
-                right = Vector3Normalize(right);
-                Vector3 forward = Vector3CrossProduct(hit.normal, right);
+                // Tangent exactly like PlaceCell (grid + R-key rotation)
+                Vector3 right = PlacementTangent(app, snapNormal);
+                Vector3 forward = Vector3CrossProduct(snapNormal, right);
+
+                // Same concave-clearing lift the placed cell will get
+                Vector3 pos = Vector3Add(snapPos,
+                                         Vector3Scale(snapNormal, ComputeSurfaceLift(app, snapPos, snapNormal, right)));
 
                 // Scale to cell size
                 right = Vector3Scale(right, preset->width / 2);
@@ -3340,9 +3794,13 @@ bool SaveProject(AppState *app, const char *path) {
     fprintf(f, "CELLSPEC %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f\n", app->cell.width, app->cell.height,
             app->cell.efficiency, app->snap.cell_gap, app->cell.voc, app->cell.isc, app->cell.vmp, app->cell.imp,
             app->cell.n_ideal, app->cell.series_r, app->cell.bypass_v_drop);
+    fprintf(f, "GAPV %.6f\n", app->snap.cell_gap_v);
     fprintf(f, "SIM %.6f %.6f %d %d %d %.6f %.6f\n", app->sim_settings.latitude, app->sim_settings.longitude,
             app->sim_settings.year, app->sim_settings.month, app->sim_settings.day, app->sim_settings.hour,
             app->sim_settings.irradiance);
+    fprintf(f, "MPPT %d %.6f %.6f %.6f\n", app->sim_settings.mppt_type, app->sim_settings.battery_voltage,
+            app->sim_settings.ambient_temp, app->sim_settings.mppt_vin_min);
+    fprintf(f, "HEADING %.6f\n", app->sim_settings.heading);
     fprintf(f, "NEXT %d %d %d\n", app->next_cell_id, app->next_string_id, app->next_bypass_diode_id);
 
     fprintf(f, "CELLS %d\n", app->cell_count);
@@ -3466,10 +3924,20 @@ bool LoadProject(AppState *app, const char *path) {
             sscanf(line + 9, "%f %f %f %f %f %f %f %f %f %f %f", &app->cell.width, &app->cell.height,
                    &app->cell.efficiency, &app->snap.cell_gap, &app->cell.voc, &app->cell.isc, &app->cell.vmp,
                    &app->cell.imp, &app->cell.n_ideal, &app->cell.series_r, &app->cell.bypass_v_drop);
+            app->snap.cell_gap_v = app->snap.cell_gap; // pre-GAPV files: one gap for both axes
+        } else if (strncmp(line, "GAPV ", 5) == 0) {
+            sscanf(line + 5, "%f", &app->snap.cell_gap_v);
         } else if (strncmp(line, "SIM ", 4) == 0) {
             sscanf(line + 4, "%f %f %d %d %d %f %f", &app->sim_settings.latitude, &app->sim_settings.longitude,
                    &app->sim_settings.year, &app->sim_settings.month, &app->sim_settings.day, &app->sim_settings.hour,
                    &app->sim_settings.irradiance);
+        } else if (strncmp(line, "HEADING ", 8) == 0) {
+            sscanf(line + 8, "%f", &app->sim_settings.heading);
+        } else if (strncmp(line, "MPPT ", 5) == 0) {
+            sscanf(line + 5, "%d %f %f %f", &app->sim_settings.mppt_type, &app->sim_settings.battery_voltage,
+                   &app->sim_settings.ambient_temp, &app->sim_settings.mppt_vin_min);
+            if (app->sim_settings.mppt_type < 0 || app->sim_settings.mppt_type > MPPT_TPEE)
+                app->sim_settings.mppt_type = MPPT_NONE;
         } else if (strncmp(line, "NEXT ", 5) == 0) {
             sscanf(line + 5, "%d %d %d", &app->next_cell_id, &app->next_string_id, &app->next_bypass_diode_id);
         } else if (strncmp(line, "CELLS ", 6) == 0) {
@@ -3565,6 +4033,13 @@ bool LoadProject(AppState *app, const char *path) {
     for (int b = 0; b < app->bypass_diode_count; b++) {
         if (app->bypass_diodes[b].id >= app->next_bypass_diode_id) {
             app->next_bypass_diode_id = app->bypass_diodes[b].id + 1;
+        }
+    }
+
+    // Concave-clearing lifts aren't stored in the file; recompute against the mesh
+    if (app->mesh_loaded) {
+        for (int i = 0; i < app->cell_count; i++) {
+            RecomputeCellLift(app, &app->cells[i]);
         }
     }
 

@@ -7,7 +7,7 @@
 //------------------------------------------------------------------------------
 // Constants
 //------------------------------------------------------------------------------
-#define STRING_SIM_MAX_CELLS 100
+#define STRING_SIM_MAX_CELLS 150
 #define STRING_SIM_SAMPLES 200
 #define STRING_SIM_MAX_SEGMENTS 20
 

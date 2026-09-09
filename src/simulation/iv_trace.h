@@ -39,9 +39,10 @@ float IVTrace_InterpI(const IVTrace *trace, float voltage);
 
 // Create an IV trace for a single cell given irradiance conditions
 // irradiance_ratio: fraction of full sun (0-1) based on angle and shading
+// temp_c: cell temperature in Celsius (25 = STC; hot cells lose ~0.3%/K power)
 // Returns the trace with properly scaled Isc
 void IVTrace_CreateCellTrace(IVTrace *trace, float voc, float isc, float n_ideal,
-                              float series_r, float irradiance_ratio);
+                              float series_r, float irradiance_ratio, float temp_c);
 
 // Create a simple linear approximation trace (faster, less accurate)
 void IVTrace_CreateSimple(IVTrace *trace, float voc, float isc, float vmp, float imp,

@@ -37,6 +37,7 @@ void StringSim_CalcStringIV(const IVTrace *cell_traces, int n_cells,
                             StringSimResult *result) {
     memset(result, 0, sizeof(StringSimResult));
     if (n_cells <= 0) return;
+    if (n_cells > STRING_SIM_MAX_CELLS) n_cells = STRING_SIM_MAX_CELLS; // internal arrays are this size
 
     float max_isc = 0;
     for (int i = 0; i < n_cells; i++) {
@@ -170,6 +171,7 @@ void StringSim_CalcStringIVSegments(const IVTrace *cell_traces, int n_cells,
                                      StringSimResult *result, bool *segment_bypassed) {
     memset(result, 0, sizeof(StringSimResult));
     if (n_cells <= 0) return;
+    if (n_cells > STRING_SIM_MAX_CELLS) n_cells = STRING_SIM_MAX_CELLS; // internal arrays are this size
 
     float max_isc = 0;
     for (int i = 0; i < n_cells; i++) {

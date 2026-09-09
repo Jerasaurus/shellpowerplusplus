@@ -25,6 +25,7 @@ int main(int argc, char *argv[]) {
 
     SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE);
     InitWindow(screenWidth, screenHeight, "Solar Array Designer");
+    SetExitKey(KEY_NULL); // ESC cancels in-app actions; it should never close the window
     SetTargetFPS(60);
 
     // Load embedded Inter font

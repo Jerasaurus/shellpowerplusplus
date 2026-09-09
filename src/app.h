@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include "raylib.h"
 #include "raymath.h"
+#include "simulation/iv_trace.h"
 
 //------------------------------------------------------------------------------
 // Constants
@@ -22,7 +23,7 @@
 #define USER_PRESETS_FILE "user_presets.txt"
 
 #define CELL_SURFACE_OFFSET 0.002f // Offset above mesh surface
-#define MIN_CELL_DISTANCE_FACTOR 1.05f // Slightly more than 1.0 to prevent any overlap
+#define MIN_CELL_DISTANCE_FACTOR 0.95f // Per-axis fraction of cell dims: <1 so gap-adjacent placement is allowed
 #define MIN_UPWARD_NORMAL 0.3f
 
 //------------------------------------------------------------------------------
@@ -73,6 +74,7 @@ typedef struct {
     Vector3 local_position; // Position in mesh-local coordinates (before transform)
     Vector3 local_tangent;
     Vector3 local_normal; // Normal in mesh-local coordinates
+    float surface_lift; // Offset above surface (m) so the quad clears concave shell; 0 = default
     int string_id; // -1 = unwired
     int order_in_string; // Order within string for series connection
     bool has_bypass_diode;
@@ -95,6 +97,9 @@ typedef struct {
     float string_voltage; // Total string voltage (V)
     int bypassed_count;   // Number of cells being bypassed
     float power_ideal;    // Power if all cells were in full sun
+    float boost_ratio;    // VBattery / string Vmp (per-string MPPT)
+    float mppt_eff;       // Converter efficiency at that boost ratio
+    float net_power;      // total_power * mppt_eff (into the battery)
 } CellString;
 
 // Bypass diode segment - bypasses cells between start and end (inclusive)
@@ -123,6 +128,9 @@ typedef struct {
     float height; // Bounding height for preview
 } CellModule;
 
+// MPPT converter models (see MPPT_NOTES.md)
+typedef enum { MPPT_NONE = 0, MPPT_PHOTON, MPPT_TPEE } MpptType;
+
 // Simulation settings
 typedef struct {
     float latitude; // degrees
@@ -131,7 +139,12 @@ typedef struct {
     int month;
     int day;
     float hour; // 0-24 decimal hours
+    float heading; // Compass direction the car's nose points (deg: 0 N, 90 E, 180 S); mesh nose = -Z
     float irradiance; // W/m^2
+    int mppt_type; // MpptType: converter efficiency model per string
+    float battery_voltage; // Pack voltage for boost ratio
+    float mppt_vin_min; // Converter minimum input voltage (V); 0 = unconstrained
+    float ambient_temp; // Ambient air temperature (C); cell temp via NOCT model
 } SimSettings;
 
 // Auto-layout settings
@@ -151,6 +164,14 @@ typedef struct {
     bool use_grid_layout; // Use grid-based layout instead of mesh triangles
 } AutoLayoutSettings;
 
+// Auto-wire settings
+typedef struct {
+    int num_strings;    // target number of strings
+    int total_diodes;   // global bypass diode budget, spread optimally across strings
+    int max_per_string; // electrical limit on cells per string (strings need NOT be equal)
+    int orientation;    // 0 = auto (pick better by simulation), 1 = rows (along grid U), 2 = columns
+} AutoWireSettings;
+
 // Candidate position for auto-layout
 typedef struct {
     Vector3 position;
@@ -162,7 +183,8 @@ typedef struct {
 // Snap settings for cell placement
 typedef struct {
     bool grid_snap_enabled; // Snap to grid
-    float cell_gap; // Gap between adjacent cells (m); grid pitch = cell width/height + gap
+    float cell_gap; // Gap between cells along the width axis (m); grid pitch = cell dim + gap
+    float cell_gap_v; // Gap along the height axis (m) - between rows
     bool align_to_surface; // Align cell orientation to surface
     bool show_grid; // Show grid overlay
 
@@ -170,6 +192,7 @@ typedef struct {
     Vector3 grid_origin; // Grid anchor point (world coordinates)
     Vector3 grid_normal; // Normal at grid origin
     float grid_rotation; // Grid rotation degrees (0-90)
+    float place_rotation; // Extra per-placement rotation (deg) about the normal; R toggles 0/90
 
     // Centerline lock: force the cross-axis of grid_origin to 0 so the grid
     // is symmetric across the car's centerline (mesh is auto-centered at X=0/Z=0 on load).
@@ -184,6 +207,7 @@ typedef struct {
 // Simulation results
 typedef struct {
     float total_power;
+    float net_power; // Wired strings' power after MPPT conversion (into battery)
     float shaded_percentage;
     int shaded_count;
     Vector3 sun_direction;
@@ -259,6 +283,10 @@ typedef struct {
     bool auto_layout_running;
     int auto_layout_progress; // 0-100 progress percentage
 
+    // Auto-wire
+    AutoWireSettings auto_wire;
+    char sweep_report[1024]; // Last string-count sweep result (shown in Wire panel)
+
     // Snap settings
     SnapSettings snap;
 
@@ -272,6 +300,7 @@ typedef struct {
     bool time_sim_run;
     TimeSimResults time_sim_results;
     CellVisMode vis_mode; // How to color cells after simulation
+    float bypass_marker_scale; // Visual size multiplier for bypass diode arcs (1 = default)
 
     // UI state
     bool show_file_dialog;
@@ -346,6 +375,10 @@ int FindCellNearRay(AppState *app, Ray ray, float *out_distance);
 void UpdateCellVisuals(AppState *app);
 Vector3 CellGetWorldPosition(AppState *app, SolarCell *cell);
 Vector3 CellGetWorldNormal(AppState *app, SolarCell *cell);
+Vector3 PlacementTangent(AppState *app, Vector3 world_normal);
+float ComputeSurfaceLift(AppState *app, Vector3 pos, Vector3 normal, Vector3 tangent);
+float CellLift(SolarCell *cell);
+void RecomputeCellLift(AppState *app, SolarCell *cell);
 
 // Cell Selection
 void ClearCellSelection(AppState *app);
@@ -365,6 +398,7 @@ void CancelCurrentString(AppState *app);
 void ClearAllWiring(AppState *app);
 Color GenerateStringColor(void);
 int AddCellsInRectToString(AppState *app, Vector2 screenMin, Vector2 screenMax);
+void DrawCellPolarityMarkers(AppState *app);
 void DrawSelectionRect(AppState *app);
 void RunGroupCellSelect(AppState *app);
 
@@ -398,15 +432,45 @@ bool IsValidSurface(AppState *app, Vector3 position, Vector3 normal);
 void DrawAutoLayoutPreview(AppState *app);
 void RunHeightBoundsEditor(AppState *app);
 
+// Auto-wire (auto_wire.c): serpentine strings + simulation-driven bypass placement
+void RunAutoWire(AppState *app);
+void RunAutoWireSweep(AppState *app); // net-power vs string count report
+
+// MPPT converter efficiency at a given boost ratio (models in MPPT_NOTES.md)
+float MpptEfficiency(int mppt_type, float boost_ratio);
+
+// Net power into the battery for a solved string IV trace: picks the operating
+// point that maximizes P * eff(Vbatt/V) (not the gross MPP), handles Vmp > Vbatt
+// for boost-only converters. Outputs the operating point if pointers non-NULL.
+float MpptNetPower(int mppt_type, float vbatt, float vin_min, const IVTrace *trace, float *out_v, float *out_i,
+                   float *out_eff);
+
+// Shared clear-sky plane-of-array irradiance model (W/m^2), used by the static
+// sim, time sim, and auto-wire sampler so they score the same physics.
+// g_setting: sim_settings.irradiance knob (1000 = clear day). normal_up = world
+// normal Y (sky-view factor). Shaded cells keep only the diffuse component.
+float ComputeCellIrradiance(float g_setting, float sun_alt_deg, float cos_inc, bool is_shaded, float normal_up);
+
+// NOCT cell temperature (C) from ambient and plane-of-array irradiance
+float CellTempFromIrradiance(float ambient_c, float poa_wm2);
+
+// Snap-grid plane basis used by wiring/export (auto_wire.c)
+void WireGridBasis(AppState *app, Vector3 *t1, Vector3 *t2);
+
+// Array wiring specification sheet (export_spec.c)
+bool ExportArraySpecSVG(AppState *app, const char *path);
+
 // Snap
 void InitSnap(AppState *app);
 Vector3 ApplyGridSnap(AppState *app, Vector3 position);
+void GridPitch(AppState *app, float *pitchU, float *pitchV);
 void DrawSnapGrid(AppState *app);
 
 // GUI
 void DrawGUI(AppState *app);
 void DrawSidebar(AppState *app);
 void DrawStatusBar(AppState *app);
+void DrawVisLegend(AppState *app);
 void SetStatus(AppState *app, const char *fmt, ...);
 int DrawImportPanel(AppState *app, int x, int y, int w);
 int DrawCellPanel(AppState *app, int x, int y, int w);

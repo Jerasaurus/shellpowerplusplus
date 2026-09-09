@@ -49,6 +49,17 @@ static bool SaveProjectDialog(char *outPath, int maxLen) {
     return false;
 }
 
+static bool SaveSvgDialog(char *outPath, int maxLen) {
+    char const *patterns[] = {"*.svg"};
+    char *result = tinyfd_saveFileDialog("Export Array Spec Sheet", "array_spec.svg", 1, patterns, "SVG drawing (*.svg)");
+    if (result) {
+        strncpy(outPath, result, maxLen - 1);
+        outPath[maxLen - 1] = '\0';
+        return true;
+    }
+    return false;
+}
+
 static bool SaveDxfDialog(char *outPath, int maxLen) {
     char const *patterns[] = {"*.dxf"};
     char *result = tinyfd_saveFileDialog("Export Layout to DXF", "layout.dxf", 1, patterns, "DXF drawing (*.dxf)");
@@ -105,13 +116,85 @@ static void FloatField(AppState *app, int x, int y, const char *label, FloatFiel
     GuiLabel((Rectangle) {x + 130, y, 30, 20}, unit);
 }
 
-static FloatFieldState g_cell_w, g_cell_h, g_cell_eff, g_cell_gap;
+static FloatFieldState g_cell_w, g_cell_h, g_cell_eff, g_cell_gap, g_cell_gap_v;
+
+//------------------------------------------------------------------------------
+// Visualization legend (colors must match DrawCell / DrawBypassDiodes)
+//------------------------------------------------------------------------------
+
+static void LegendSwatchRow(int x, int *y, Color c, const char *text) {
+    DrawRectangle(x, *y + 3, 14, 14, c);
+    DrawRectangleLines(x, *y + 3, 14, 14, DARKGRAY);
+    GuiLabel((Rectangle) {x + 20, *y, 200, 20}, text);
+    *y += 20;
+}
+
+static void LegendGradientRow(int x, int *y, Color a, Color b, const char *text) {
+    DrawRectangleGradientH(x, *y + 3, 70, 14, a, b);
+    DrawRectangleLines(x, *y + 3, 70, 14, DARKGRAY);
+    GuiLabel((Rectangle) {x + 76, *y, 150, 20}, text);
+    *y += 20;
+}
+
+void DrawVisLegend(AppState *app) {
+    if (!app->sim_run || app->cell_count == 0)
+        return;
+
+    int rows;
+    const char *title;
+    switch (app->vis_mode) {
+        case VIS_MODE_CELL_FLUX:    title = "Cell Flux";     rows = 2; break;
+        case VIS_MODE_CELL_CURRENT: title = "Cell Current";  rows = 2; break;
+        case VIS_MODE_SHADING:      title = "Shading";       rows = 2; break;
+        case VIS_MODE_BYPASS:       title = "Bypass Status"; rows = 6; break;
+        default:                    title = "String Power";  rows = 1; break;
+    }
+
+    int w = 210;
+    int h = 26 + rows * 20 + 8;
+    int x = app->screen_width - w - 10;
+    int y = app->screen_height - 30 - h - 10; // above status bar
+
+    DrawRectangle(x, y, w, h, (Color) {245, 245, 245, 235});
+    DrawRectangleLines(x, y, w, h, DARKGRAY);
+
+    int cx = x + 8, cy = y + 4;
+    GuiLabel((Rectangle) {cx, cy, w - 16, 20}, title);
+    cy += 24;
+
+    switch (app->vis_mode) {
+        case VIS_MODE_CELL_FLUX:
+            LegendGradientRow(cx, &cy, RED, GREEN, "low -> high flux");
+            LegendSwatchRow(cx, &cy, COLOR_CELL_SHADED, "Shaded");
+            break;
+        case VIS_MODE_CELL_CURRENT:
+            LegendGradientRow(cx, &cy, BLUE, YELLOW, "0 -> Isc");
+            LegendSwatchRow(cx, &cy, COLOR_CELL_SHADED, "Shaded");
+            break;
+        case VIS_MODE_SHADING:
+            LegendSwatchRow(cx, &cy, (Color) {255, 220, 100, 255}, "Sunlit");
+            LegendSwatchRow(cx, &cy, (Color) {80, 80, 80, 255}, "Shaded");
+            break;
+        case VIS_MODE_BYPASS:
+            LegendSwatchRow(cx, &cy, (Color) {255, 100, 100, 255}, "Bypassed (X mark)");
+            LegendSwatchRow(cx, &cy, (Color) {255, 165, 0, 255}, "Shaded, no bypass!");
+            LegendSwatchRow(cx, &cy, (Color) {100, 200, 100, 255}, "Producing");
+            LegendSwatchRow(cx, &cy, COLOR_CELL_UNWIRED, "Unwired");
+            LegendSwatchRow(cx, &cy, RED, "Diode arc: conducting");
+            LegendSwatchRow(cx, &cy, (Color) {0, 140, 0, 255}, "Diode arc: idle");
+            break;
+        default:
+            LegendGradientRow(cx, &cy, RED, GREEN, "0 -> 100% of ideal");
+            break;
+    }
+}
 
 void DrawGUI(AppState *app) {
     g_vismode_dropdown_y = -1;
 
     DrawSidebar(app);
     DrawStatusBar(app);
+    DrawVisLegend(app);
 
     // Draw dropdowns last (raygui draws expanded items inline, so they get covered otherwise)
     int padding = 10;
@@ -594,8 +677,11 @@ int DrawCellPanel(AppState *app, int x, int y, int w) {
         }
         y += 30;
     } else {
-        GuiLabel((Rectangle) {x, y, w, 40}, "Click on mesh to place\nRight-click to remove");
-        y += 45;
+        char placeHint[96];
+        snprintf(placeHint, sizeof(placeHint), "Click on mesh to place\nRight-click to remove\nR: rotate 90 (now %.0f deg)",
+                 app->snap.place_rotation);
+        GuiLabel((Rectangle) {x, y, w, 58}, placeHint);
+        y += 62;
     }
 
     char cellInfo[64];
@@ -623,8 +709,10 @@ int DrawCellPanel(AppState *app, int x, int y, int w) {
     GuiCheckBox((Rectangle) {x, y, 20, 20}, "Show Grid", &app->snap.show_grid);
     y += 24;
 
-    // Gap between cells; grid pitch = cell width/height + gap
-    FloatField(app, x, y, "Cell Gap:", &g_cell_gap, &app->snap.cell_gap, 1000.0f, 0.0f, 100.0f, "mm");
+    // Per-axis gap between cells; grid pitch = cell dim + gap
+    FloatField(app, x, y, "Gap W:", &g_cell_gap, &app->snap.cell_gap, 1000.0f, 0.0f, 100.0f, "mm");
+    y += 24;
+    FloatField(app, x, y, "Gap H:", &g_cell_gap_v, &app->snap.cell_gap_v, 1000.0f, 0.0f, 100.0f, "mm");
     y += 24;
 
     // Rotation slider (0-90 degrees)
@@ -879,6 +967,71 @@ int DrawCellPanel(AppState *app, int x, int y, int w) {
 }
 
 int DrawWiringPanel(AppState *app, int x, int y, int w) {
+    GuiLabel((Rectangle) {x, y, w, 20}, "AUTO-WIRE");
+    y += 22;
+
+    GuiLabel((Rectangle) {x, y, 90, 20}, "Strings:");
+    static bool nsEdit = false;
+    if (GuiSpinner((Rectangle) {x + 95, y, w - 95, 20}, NULL, &app->auto_wire.num_strings, 1, MAX_STRINGS, nsEdit))
+        nsEdit = !nsEdit;
+    if (nsEdit) app->gui_text_editing = true;
+    y += 24;
+
+    GuiLabel((Rectangle) {x, y, 90, 20}, "Diodes:");
+    static bool ndEdit = false;
+    if (GuiSpinner((Rectangle) {x + 95, y, w - 95, 20}, NULL, &app->auto_wire.total_diodes, 0, MAX_BYPASS_DIODES,
+                   ndEdit))
+        ndEdit = !ndEdit;
+    if (ndEdit) app->gui_text_editing = true;
+    y += 24;
+
+    GuiLabel((Rectangle) {x, y, 90, 20}, "Max/str:");
+    static bool mpsEdit = false;
+    if (GuiSpinner((Rectangle) {x + 95, y, w - 95, 20}, NULL, &app->auto_wire.max_per_string, 1, 150, mpsEdit))
+        mpsEdit = !mpsEdit;
+    if (mpsEdit) app->gui_text_editing = true;
+    y += 24;
+
+    GuiLabel((Rectangle) {x, y, 90, 20}, "Serpentine:");
+    GuiToggleGroup((Rectangle) {x + 95, y, (w - 95 - 4) / 3, 20}, "Auto;Rows;Cols", &app->auto_wire.orientation);
+    y += 24;
+
+    if (GuiButton((Rectangle) {x, y, w, 25}, "#211#Auto-Wire + Bypass")) {
+        RunAutoWire(app);
+    }
+    y += 28;
+
+    // Net-power vs string count trade study (uses the MPPT model from the Sim tab)
+    if (GuiButton((Rectangle) {x, y, w, 25}, "#191#Sweep String Counts")) {
+        RunAutoWireSweep(app);
+    }
+    y += 28;
+
+    if (app->sweep_report[0]) {
+        int lines = 0;
+        for (const char *c = app->sweep_report; *c; c++)
+            if (*c == '\n')
+                lines++;
+        GuiLabel((Rectangle) {x, y, w, 18 * lines}, app->sweep_report);
+        y += 18 * lines + 4;
+    }
+
+    // Build-document export: layout + string order + polarity + diode junctions
+    if (GuiButton((Rectangle) {x, y, w, 25}, "#02#Export Spec Sheet (SVG)")) {
+        char path[MAX_PATH_LENGTH] = {0};
+        if (SaveSvgDialog(path, MAX_PATH_LENGTH)) {
+            if (ExportArraySpecSVG(app, path)) {
+                SetStatus(app, "Exported array spec: %s", path);
+            } else {
+                SetStatus(app, "Spec export failed (no cells, or file not writable)");
+            }
+        }
+    }
+    y += 30;
+
+    GuiLine((Rectangle) {x, y, w, 1}, NULL);
+    y += 10;
+
     GuiLabel((Rectangle) {x, y, w, 20}, "WIRING");
     y += 25;
 
@@ -966,6 +1119,10 @@ int DrawWiringPanel(AppState *app, int x, int y, int w) {
     }
     y += 30;
 
+    GuiLabel((Rectangle) {x, y, 90, 20}, "Marker size:");
+    GuiSlider((Rectangle) {x + 95, y, w - 95, 20}, NULL, NULL, &app->bypass_marker_scale, 0.5f, 4.0f);
+    y += 24;
+
     return y;
 }
 
@@ -1024,6 +1181,11 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
     if (lonEditMode) app->gui_text_editing = true;
     y += 27;
 
+    // Car compass heading (rotates the sun around the car; 0 N, 90 E, 180 S)
+    static FloatFieldState g_heading;
+    FloatField(app, x, y, "Heading:", &g_heading, &app->sim_settings.heading, 1.0f, 0.0f, 360.0f, "deg");
+    y += 27;
+
     // Date
     GuiLabel((Rectangle) {x, y, 60, 20}, "Month:");
     GuiSpinner((Rectangle) {x + 65, y, w - 65, 20}, NULL, &app->sim_settings.month, 1, 12, false);
@@ -1059,6 +1221,31 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
     if (irrEditMode) app->gui_text_editing = true;
     GuiLabel((Rectangle) {x + 140, y, 50, 20}, "W/m2");
     y += 30;
+
+    // Ambient temperature (cell temp via NOCT; hot cells lose ~0.3%/K)
+    static FloatFieldState g_ambient;
+    FloatField(app, x, y, "Ambient:", &g_ambient, &app->sim_settings.ambient_temp, 1.0f, -20.0f, 60.0f, "C");
+    y += 24;
+
+    // MPPT converter model (per-string boost efficiency; see MPPT_NOTES.md)
+    GuiLabel((Rectangle) {x, y, 50, 20}, "MPPT:");
+    GuiToggleGroup((Rectangle) {x + 55, y, (w - 55 - 4) / 3, 20}, "None;Photon;TPEE", &app->sim_settings.mppt_type);
+    y += 24;
+
+    if (app->sim_settings.mppt_type != MPPT_NONE) {
+        static FloatFieldState g_vbatt;
+        FloatField(app, x, y, "Battery:", &g_vbatt, &app->sim_settings.battery_voltage, 1.0f, 12.0f, 1000.0f, "V");
+        y += 24;
+        // Converter tracking window floor - the physical limit that punishes
+        // too-many-strings (low string voltage) in the sweep. 0 disables.
+        static FloatFieldState g_vinmin;
+        FloatField(app, x, y, "Vin min:", &g_vinmin, &app->sim_settings.mppt_vin_min, 1.0f, 0.0f, 500.0f, "V");
+        y += 24;
+        if (app->sim_settings.mppt_type == MPPT_TPEE) {
+            GuiLabel((Rectangle) {x, y, w, 20}, "TPEE curve is a PLACEHOLDER");
+            y += 20;
+        }
+    }
 
     // =========================================================================
     // STATIC (INSTANT) SIMULATION SECTION
@@ -1108,6 +1295,21 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
                      app->sim_results.sun_altitude, app->sim_results.sun_azimuth);
             GuiLabel((Rectangle) {x, y, w, 55}, results);
             y += 60;
+
+            if (app->sim_settings.mppt_type != MPPT_NONE) {
+                snprintf(results, sizeof(results), "Into battery: %.1f W", app->sim_results.net_power);
+                GuiLabel((Rectangle) {x, y, w, 20}, results);
+                y += 20;
+                // Per-string boost/efficiency breakdown (first few strings)
+                for (int s = 0; s < app->string_count && s < 6; s++) {
+                    CellString *str = &app->strings[s];
+                    snprintf(results, sizeof(results), " S%d: %.0fV boost %.2f eff %.1f%% -> %.1fW", str->id,
+                             str->string_voltage, str->boost_ratio, str->mppt_eff * 100.0f, str->net_power);
+                    GuiLabel((Rectangle) {x, y, w, 18}, results);
+                    y += 18;
+                }
+                y += 6;
+            }
         } else {
             snprintf(results, sizeof(results),
                      "Power: %.1f W | Shaded: %.1f%%\n"

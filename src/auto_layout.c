@@ -329,9 +329,9 @@ int RunAutoLayout(AppState *app) {
     LayoutCandidate *candidates = (LayoutCandidate *)malloc(MAX_CANDIDATES * sizeof(LayoutCandidate));
     int candidate_count = 0;
 
-    // Rectangular pitch: cell footprint plus gap (width along tangent1, height along tangent2)
-    float pitchU = preset->width + app->snap.cell_gap;
-    float pitchV = preset->height + app->snap.cell_gap;
+    // Rectangular pitch: cell footprint plus gap, swapped if placement rotation is 90
+    float pitchU, pitchV;
+    GridPitch(app, &pitchU, &pitchV);
     if (pitchU <= 0 || pitchV <= 0) {
         free(candidates);
         app->auto_layout_running = false;
