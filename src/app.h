@@ -103,6 +103,8 @@ typedef struct {
     float wire_jumper_m;  // Wire length between non-adjacent consecutive cells (m)
     float wire_res_ohm;   // Lumped wiring resistance used by the sim (ohm)
     float wire_loss_w;    // I^2 R wiring loss at the string's operating point (W)
+    float diode_loss_w;   // bypass diode conduction + leakage loss at the operating point (W)
+    float hotspot_w;      // largest power dissipated in one reverse-biased cell (W)
 } CellString;
 
 // Bypass diode segment - bypasses cells between start and end (inclusive)
@@ -153,6 +155,13 @@ typedef struct {
     // Copper at 20 C: 18 AWG ~21, 16 AWG ~13.2, 14 AWG ~8.3, 12 AWG ~5.2 mOhm/m.
     float wire_mohm_per_m; // Conductor resistance per metre of wire (mOhm/m)
     float wire_lead_m;     // Total length of both string leads to the MPPT, per string (m)
+    // Bypass diode model (index into DIODE_MODELS, simulation/bypass_model.h) and the
+    // cells' reverse-bias branch (Bishop model). Placeholders until reverse I-V is measured.
+    int diode_model;
+    float rev_rsh; // cell shunt resistance in reverse bias (ohm)
+    float rev_vbr; // cell breakdown voltage magnitude (V)
+    float rev_a;   // Bishop avalanche fraction
+    float rev_m;   // Bishop avalanche exponent
 } SimSettings;
 
 // Auto-layout settings
@@ -217,6 +226,12 @@ typedef struct {
     float total_power;
     float net_power; // Wired strings' power after MPPT conversion (into battery)
     float wire_loss_w; // Total I^2 R wiring loss across strings (W, already deducted)
+    float diode_cond_w;  // bypass diode forward (conduction) loss, all strings (W)
+    float diode_leak_w;  // bypass diode leakage loss, all strings (W)
+    float hotspot_w;     // worst single-cell reverse-bias dissipation (W)
+    int hotspot_cell_id; // id of that cell (-1 = none)
+    int diode_vr_violations; // segments whose open-circuit voltage exceeds the diode's rating
+    int diode_segments_ignored; // partially overlapping segments skipped by the solver
     float shaded_percentage;
     int shaded_count;
     Vector3 sun_direction;
@@ -231,6 +246,9 @@ typedef struct TimeSimResults {
     float average_shaded_pct; // Average shading percentage
     float min_power_w; // Minimum power (when not zero)
     float energy_by_hour[24]; // Energy breakdown by hour (optional)
+    float diode_cond_wh; // bypass diode conduction loss over the day (Wh, heading-averaged)
+    float diode_leak_wh; // bypass diode leakage loss over the day (Wh, heading-averaged)
+    float max_hotspot_w; // worst single-cell reverse-bias dissipation seen (W)
 } TimeSimResults;
 // Camera controller state
 typedef struct {

@@ -162,6 +162,7 @@ set(SOURCES
     src/lib/tinyfiledialogs.c
     src/simulation/iv_trace.c
     src/simulation/string_sim.c
+    src/simulation/bypass_model.c
 )
 
 # Executable

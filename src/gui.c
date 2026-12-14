@@ -7,6 +7,7 @@
 #include <string.h>
 #include <math.h>
 #include "app.h"
+#include "simulation/bypass_model.h"
 #include "lib/tinyfiledialogs.h"
 #include "raygui.h"
 
@@ -1234,6 +1235,29 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
     FloatField(app, x, y, "Leads:", &g_wire_lead, &app->sim_settings.wire_lead_m, 1.0f, 0.0f, 100.0f, "m/str");
     y += 24;
 
+    // Bypass diode model (all diodes) - click to cycle
+    static char diodeNames[256] = {0};
+    if (!diodeNames[0]) {
+        for (int i = 0; i < DIODE_MODEL_COUNT; i++) {
+            if (i) strncat(diodeNames, ";", sizeof(diodeNames) - strlen(diodeNames) - 1);
+            strncat(diodeNames, DIODE_MODELS[i].short_name, sizeof(diodeNames) - strlen(diodeNames) - 1);
+        }
+    }
+    GuiLabel((Rectangle) {x, y, 55, 20}, "Diode:");
+    GuiComboBox((Rectangle) {x + 55, y, w - 55, 20}, diodeNames, &app->sim_settings.diode_model);
+    y += 24;
+
+    // Cell reverse-bias branch (Bishop model) - placeholders until reverse I-V is measured
+    static FloatFieldState g_rsh, g_vbr, g_reva, g_revm;
+    FloatField(app, x, y, "Rev Rsh:", &g_rsh, &app->sim_settings.rev_rsh, 1.0f, 0.1f, 100000.0f, "ohm");
+    y += 24;
+    FloatField(app, x, y, "Rev Vbr:", &g_vbr, &app->sim_settings.rev_vbr, 1.0f, 0.5f, 100.0f, "V");
+    y += 24;
+    FloatField(app, x, y, "Rev a:", &g_reva, &app->sim_settings.rev_a, 1.0f, 0.0f, 10.0f, "");
+    y += 24;
+    FloatField(app, x, y, "Rev m:", &g_revm, &app->sim_settings.rev_m, 1.0f, 0.5f, 10.0f, "");
+    y += 24;
+
     // MPPT converter model (per-string boost efficiency; see MPPT_NOTES.md)
     GuiLabel((Rectangle) {x, y, 50, 20}, "MPPT:");
     GuiToggleGroup((Rectangle) {x + 55, y, (w - 55 - 4) / 3, 20}, "None;Photon;TPEE", &app->sim_settings.mppt_type);
@@ -1305,6 +1329,28 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
                      app->sim_results.sun_altitude, app->sim_results.sun_azimuth);
             GuiLabel((Rectangle) {x, y, w, 55}, results);
             y += 60;
+
+            snprintf(results, sizeof(results), "Diodes: %.2f W fwd + %.2f W leak", app->sim_results.diode_cond_w,
+                     app->sim_results.diode_leak_w);
+            GuiLabel((Rectangle) {x, y, w, 20}, results);
+            y += 20;
+            if (app->sim_results.hotspot_cell_id >= 0) {
+                snprintf(results, sizeof(results), "Hotspot: %.1f W in cell %d", app->sim_results.hotspot_w,
+                         app->sim_results.hotspot_cell_id);
+                GuiLabel((Rectangle) {x, y, w, 20}, results);
+                y += 20;
+            }
+            if (app->sim_results.diode_vr_violations > 0) {
+                snprintf(results, sizeof(results), "WARN: %d segment(s) exceed diode Vr", app->sim_results.diode_vr_violations);
+                GuiLabel((Rectangle) {x, y, w, 20}, results);
+                y += 20;
+            }
+            if (app->sim_results.diode_segments_ignored > 0) {
+                snprintf(results, sizeof(results), "WARN: %d overlapping diode(s) ignored",
+                         app->sim_results.diode_segments_ignored);
+                GuiLabel((Rectangle) {x, y, w, 20}, results);
+                y += 20;
+            }
 
             if (app->sim_settings.wire_mohm_per_m > 0) {
                 snprintf(results, sizeof(results), "Wiring loss: %.2f W (included)", app->sim_results.wire_loss_w);
@@ -1405,6 +1451,12 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
 
         GuiLabel((Rectangle) {x, y, w, 70}, timeResults);
         y += 75;
+
+        snprintf(timeResults, sizeof(timeResults), "Diode loss: %.1f Wh fwd + %.2f Wh leak\nWorst hotspot: %.1f W",
+                 app->time_sim_results.diode_cond_wh, app->time_sim_results.diode_leak_wh,
+                 app->time_sim_results.max_hotspot_w);
+        GuiLabel((Rectangle) {x, y, w, 36}, timeResults);
+        y += 40;
 
         // Per-string energy breakdown
         if (app->string_count > 0) {

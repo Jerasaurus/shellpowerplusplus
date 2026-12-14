@@ -9,6 +9,7 @@
 #include "updater.h"
 #include "simulation/iv_trace.h"
 #include "simulation/string_sim.h"
+#include "simulation/bypass_model.h"
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -293,6 +294,63 @@ float StringWiringResistance(AppState *app, const CellString *str, float *out_ju
     return (jumper + lead) * app->sim_settings.wire_mohm_per_m * 0.001f;
 }
 
+// One string through the physical bypass model (simulation/bypass_model.c), shared
+// by the instant and time sims. poa_by_cell[c] is each cell's plane-of-array
+// irradiance in W/m2, indexed like app->cells. Segment diodes and per-cell diode
+// flags are both converted to diode segments, so the two sims treat them the same.
+// Fills cell_indices (string order -> app->cells index); returns the cell count.
+static int SolveStringPhysical(AppState *app, const CellString *str, const float *poa_by_cell,
+                               StringSimResult *result, BypassDetail *detail, int *cell_indices) {
+    CellPreset *preset = &app->cell;
+    static IVTrace traces[MAX_CELLS_PER_STRING];
+    static float temps[MAX_CELLS_PER_STRING];
+    static DiodeSegment segs[BYPASS_MAX_SEGMENTS];
+    int order_to_idx[MAX_CELLS_PER_STRING];
+    int n = 0;
+
+    for (int order = 0; order < str->cell_count && order < MAX_CELLS_PER_STRING; order++) {
+        order_to_idx[order] = -1;
+        for (int c = 0; c < app->cell_count; c++) {
+            if (app->cells[c].string_id == str->id && app->cells[c].order_in_string == order) {
+                float poa = poa_by_cell[c];
+                temps[n] = CellTempFromIrradiance(app->sim_settings.ambient_temp, poa);
+                IVTrace_CreateCellTrace(&traces[n], preset->voc, preset->isc, preset->n_ideal, preset->series_r,
+                                        poa / 1000.0f, temps[n]);
+                order_to_idx[order] = n;
+                cell_indices[n] = c;
+                n++;
+                break;
+            }
+        }
+    }
+
+    int ns = 0;
+    for (int d = 0; d < app->bypass_diode_count && ns < BYPASS_MAX_SEGMENTS; d++) {
+        BypassDiode *diode = &app->bypass_diodes[d];
+        if (diode->string_id != str->id) continue;
+        int so = -1, eo = -1;
+        for (int c = 0; c < app->cell_count; c++) {
+            if (app->cells[c].id == diode->start_cell_id) so = app->cells[c].order_in_string;
+            if (app->cells[c].id == diode->end_cell_id) eo = app->cells[c].order_in_string;
+        }
+        if (so < 0 || eo < 0 || so >= str->cell_count || eo >= str->cell_count) continue;
+        int a = order_to_idx[so < eo ? so : eo], b = order_to_idx[so > eo ? so : eo];
+        if (a < 0 || b < 0) continue;
+        segs[ns++] = (DiodeSegment) {a, b};
+    }
+    for (int i = 0; i < n && ns < BYPASS_MAX_SEGMENTS; i++) {
+        if (app->cells[cell_indices[i]].has_bypass_diode) segs[ns++] = (DiodeSegment) {i, i};
+    }
+
+    int dm = app->sim_settings.diode_model;
+    if (dm < 0 || dm >= DIODE_MODEL_COUNT) dm = 0;
+    CellReverseModel rev = {app->sim_settings.rev_rsh, app->sim_settings.rev_vbr, app->sim_settings.rev_a,
+                            app->sim_settings.rev_m};
+    BypassSim_SolveString(traces, temps, n, segs, ns, &DIODE_MODELS[dm], preset->bypass_v_drop, &rev, result,
+                          detail);
+    return n;
+}
+
 const CellPreset *GetPreset(AppState *app, int index) {
     if (index >= 0 && index < CELL_PRESET_COUNT)
         return &CELL_PRESETS[index];
@@ -472,11 +530,16 @@ void AppInit(AppState *app) {
     app->sim_settings.heading = 180.0f;
     app->sim_settings.irradiance = 1000.0f;
     app->sim_settings.mppt_type = MPPT_NONE;
-    app->sim_settings.battery_voltage = 120.0f;
+    app->sim_settings.battery_voltage = 130.0f; // team nominal (max 150 V, min 80 V)
     app->sim_settings.mppt_vin_min = 0.0f; // enter the converter's datasheet minimum
     app->sim_settings.ambient_temp = 25.0f;
     app->sim_settings.wire_mohm_per_m = 0.0f; // off until set; see SimSettings for gauge values
     app->sim_settings.wire_lead_m = 0.0f;
+    app->sim_settings.diode_model = 1; // PMEG045T100EPE reference Schottky
+    app->sim_settings.rev_rsh = 20.0f; // cell sheet minimum; placeholder until reverse I-V is measured
+    app->sim_settings.rev_vbr = 15.0f; // generic c-Si placeholder
+    app->sim_settings.rev_a = 0.1f;
+    app->sim_settings.rev_m = 3.0f;
     app->sim_run = false;
 
     // UI
@@ -2289,83 +2352,31 @@ void RunStaticSimulation(AppState *app) {
     float total_string_power = 0;
     float total_unwired_power = 0;
 
+    // Plane-of-array irradiance per cell (shaded cells keep the diffuse part)
+    static float poa_by_cell[MAX_CELLS];
+    for (int c = 0; c < app->cell_count; c++) {
+        SolarCell *cell = &app->cells[c];
+        Vector3 worldNormal = CellGetWorldNormal(app, cell);
+        float cosAngle = Vector3DotProduct(worldNormal, app->sim_results.sun_direction);
+        poa_by_cell[c] = ComputeCellIrradiance(app->sim_settings.irradiance, app->sim_results.sun_altitude, cosAngle,
+                                               cell->is_shaded, worldNormal.y);
+    }
+    app->sim_results.diode_cond_w = 0;
+    app->sim_results.diode_leak_w = 0;
+    app->sim_results.hotspot_w = 0;
+    app->sim_results.hotspot_cell_id = -1;
+    app->sim_results.diode_vr_violations = 0;
+    app->sim_results.diode_segments_ignored = 0;
+
     for (int s = 0; s < app->string_count; s++) {
         CellString *str = &app->strings[s];
         if (str->cell_count == 0) continue;
 
-        IVTrace cell_traces[MAX_CELLS_PER_STRING];
+        // Physical bypass model: cell reverse branch + diode forward/leakage curves
+        static BypassDetail detail;
         int cell_indices[MAX_CELLS_PER_STRING];
-        int order_to_idx[MAX_CELLS_PER_STRING];
-        int string_cell_count = 0;
-
-        // Build IV traces ordered by wiring order
-        for (int order = 0; order < str->cell_count; order++) {
-            for (int c = 0; c < app->cell_count; c++) {
-                if (app->cells[c].string_id == str->id && app->cells[c].order_in_string == order) {
-                    SolarCell *cell = &app->cells[c];
-
-                    Vector3 worldNormal = CellGetWorldNormal(app, cell);
-                    float cosAngle = Vector3DotProduct(worldNormal, app->sim_results.sun_direction);
-                    float poa = ComputeCellIrradiance(app->sim_settings.irradiance, app->sim_results.sun_altitude,
-                                                     cosAngle, cell->is_shaded, worldNormal.y);
-                    float cell_temp = CellTempFromIrradiance(app->sim_settings.ambient_temp, poa);
-
-                    IVTrace_CreateCellTrace(&cell_traces[string_cell_count],
-                                            preset->voc, preset->isc, preset->n_ideal,
-                                            preset->series_r, poa / 1000.0f, cell_temp);
-
-                    order_to_idx[order] = string_cell_count;
-                    cell_indices[string_cell_count] = c;
-                    string_cell_count++;
-                    break;
-                }
-            }
-        }
-
-        // Build segment bypass array
-        SegmentBypass segments[STRING_SIM_MAX_SEGMENTS];
-        int n_segments = 0;
-
-        for (int d = 0; d < app->bypass_diode_count && n_segments < STRING_SIM_MAX_SEGMENTS; d++) {
-            BypassDiode *diode = &app->bypass_diodes[d];
-            if (diode->string_id != str->id) continue;
-
-            int start_order = -1, end_order = -1;
-            for (int c = 0; c < app->cell_count; c++) {
-                if (app->cells[c].id == diode->start_cell_id)
-                    start_order = app->cells[c].order_in_string;
-                if (app->cells[c].id == diode->end_cell_id)
-                    end_order = app->cells[c].order_in_string;
-            }
-
-            if (start_order >= 0 && end_order >= 0) {
-                int min_order = start_order < end_order ? start_order : end_order;
-                int max_order = start_order > end_order ? start_order : end_order;
-
-                if (min_order < str->cell_count && max_order < str->cell_count) {
-                    segments[n_segments].start_idx = order_to_idx[min_order];
-                    segments[n_segments].end_idx = order_to_idx[max_order];
-                    segments[n_segments].v_drop = preset->bypass_v_drop;
-                    n_segments++;
-                }
-            }
-        }
-
         StringSimResult sim_result;
-        bool segment_bypassed[STRING_SIM_MAX_SEGMENTS] = {false};
-
-        if (n_segments > 0) {
-            StringSim_CalcStringIVSegments(cell_traces, string_cell_count,
-                                           segments, n_segments,
-                                           &sim_result, segment_bypassed);
-        } else {
-            bool has_bypass[MAX_CELLS_PER_STRING];
-            for (int i = 0; i < string_cell_count; i++) {
-                has_bypass[i] = app->cells[cell_indices[i]].has_bypass_diode;
-            }
-            StringSim_CalcStringIV(cell_traces, string_cell_count,
-                                   preset->bypass_v_drop, has_bypass, &sim_result);
-        }
+        int string_cell_count = SolveStringPhysical(app, str, poa_by_cell, &sim_result, &detail, cell_indices);
 
         // Wiring resistance: shifts the whole string curve before the MPPT picks a point
         str->wire_res_ohm = StringWiringResistance(app, str, &str->wire_jumper_m);
@@ -2377,6 +2388,16 @@ void RunStaticSimulation(AppState *app) {
         str->string_current = sim_result.current;
         str->string_voltage = sim_result.voltage;
         str->bypassed_count = sim_result.cells_bypassed;
+        str->diode_loss_w = detail.diode_cond_w + detail.diode_leak_w;
+        str->hotspot_w = detail.max_cell_diss_w;
+        app->sim_results.diode_cond_w += detail.diode_cond_w;
+        app->sim_results.diode_leak_w += detail.diode_leak_w;
+        app->sim_results.diode_vr_violations += detail.vr_violations;
+        app->sim_results.diode_segments_ignored += detail.segments_ignored;
+        if (detail.max_cell_diss_w > app->sim_results.hotspot_w && detail.max_cell_idx >= 0) {
+            app->sim_results.hotspot_w = detail.max_cell_diss_w;
+            app->sim_results.hotspot_cell_id = app->cells[cell_indices[detail.max_cell_idx]].id;
+        }
 
         // Per-string MPPT conversion into the battery (operating point re-picked
         // net of converter efficiency - can differ from the gross MPP)
@@ -2386,53 +2407,14 @@ void RunStaticSimulation(AppState *app) {
         str->boost_ratio = (opV > 0.1f) ? app->sim_settings.battery_voltage / opV : 0;
         str->mppt_eff = opEff;
 
-        // Determine cell bypass state (smallest segment wins for nested bypasses)
-        int seg_sizes[STRING_SIM_MAX_SEGMENTS];
-        for (int seg = 0; seg < n_segments; seg++) {
-            seg_sizes[seg] = segments[seg].end_idx - segments[seg].start_idx + 1;
-        }
-
+        // Per-cell state at the (gross) operating point, from the solver: a cell
+        // counts as bypassed when a diode spanning it conducts; cell_v < 0 means
+        // the cell is reverse biased (dissipating power).
         for (int i = 0; i < string_cell_count; i++) {
-            int c = cell_indices[i];
-            SolarCell *cell = &app->cells[c];
-            bool cell_bypassed = false;
-
-            if (n_segments > 0) {
-                int smallest_bypassed_size = string_cell_count + 1;
-                int smallest_active_size = string_cell_count + 1;
-
-                for (int seg = 0; seg < n_segments; seg++) {
-                    if (i >= segments[seg].start_idx && i <= segments[seg].end_idx) {
-                        if (segment_bypassed[seg]) {
-                            if (seg_sizes[seg] < smallest_bypassed_size)
-                                smallest_bypassed_size = seg_sizes[seg];
-                        } else {
-                            if (seg_sizes[seg] < smallest_active_size)
-                                smallest_active_size = seg_sizes[seg];
-                        }
-                    }
-                }
-
-                if (smallest_bypassed_size < string_cell_count + 1 &&
-                    smallest_active_size >= smallest_bypassed_size) {
-                    cell_bypassed = true;
-                }
-            }
-
-            if (!cell_bypassed && n_segments == 0 && cell->has_bypass_diode) {
-                if (sim_result.current >= cell_traces[i].Isc)
-                    cell_bypassed = true;
-            }
-
-            if (cell_bypassed) {
-                cell->is_bypassed = true;
-                cell->voltage_output = -preset->bypass_v_drop;
-                cell->power_output = sim_result.current * cell->voltage_output;
-            } else {
-                cell->is_bypassed = false;
-                cell->voltage_output = IVTrace_InterpV(&cell_traces[i], sim_result.current);
-                cell->power_output = sim_result.current * cell->voltage_output;
-            }
+            SolarCell *cell = &app->cells[cell_indices[i]];
+            cell->voltage_output = detail.cell_v[i];
+            cell->power_output = detail.cell_i[i] * detail.cell_v[i];
+            cell->is_bypassed = detail.cell_bypassed[i];
         }
 
         str->power_ideal = string_cell_count * preset->vmp * preset->imp;
@@ -2506,6 +2488,7 @@ void RunTimeSimulationAnimated(AppState *app) {
 
     float total_energy = 0.0f;
     float peak_power = 0.0f;
+    float diode_cond_wh = 0.0f, diode_leak_wh = 0.0f, max_hotspot = 0.0f;
     int total_samples = 0;
     int shaded_samples = 0;
 
@@ -2539,6 +2522,7 @@ void RunTimeSimulationAnimated(AppState *app) {
 
         // Accumulator for this time step (sum across all headings, then average)
         float time_step_power_sum = 0.0f;
+        float step_diode_cond = 0.0f, step_diode_leak = 0.0f; // summed over headings
 
         // Temporary accumulators for this time step's cell energy
         // (we average over headings, then add to total cell_energy)
@@ -2597,71 +2581,35 @@ void RunTimeSimulationAnimated(AppState *app) {
                 cell->current_output = preset->isc * cell_irradiance_ratio[c];
             }
 
-            // Second pass: calculate string power using IV trace model with the
-            // real segment bypass diodes (same electrical model as the static sim)
+            // Second pass: string power through the physical bypass model (same
+            // electrical model as the static sim: SolveStringPhysical)
+            static float poa_by_cell[MAX_CELLS];
+            for (int c = 0; c < app->cell_count; c++)
+                poa_by_cell[c] = cell_irradiance_ratio[c] * 1000.0f;
+
             for (int s = 0; s < app->string_count; s++) {
                 CellString *str = &app->strings[s];
                 if (str->cell_count == 0) continue;
 
-                // IV traces ordered by wiring order (segments are order-indexed)
-                IVTrace cell_traces[MAX_CELLS_PER_STRING];
+                static BypassDetail detail;
                 int cell_indices[MAX_CELLS_PER_STRING];
-                int string_cell_count = 0;
-
-                for (int order = 0; order < str->cell_count; order++) {
-                    for (int c = 0; c < app->cell_count; c++) {
-                        if (app->cells[c].string_id == str->id && app->cells[c].order_in_string == order) {
-                            float poa1000 = cell_irradiance_ratio[c] * 1000.0f;
-                            IVTrace_CreateCellTrace(&cell_traces[string_cell_count],
-                                                    preset->voc, preset->isc, preset->n_ideal, preset->series_r,
-                                                    cell_irradiance_ratio[c],
-                                                    CellTempFromIrradiance(app->sim_settings.ambient_temp, poa1000));
-                            cell_indices[string_cell_count] = c;
-                            string_cell_count++;
-                            break;
-                        }
-                    }
-                }
-
-                // Segment bypass diodes on this string
-                SegmentBypass segments[STRING_SIM_MAX_SEGMENTS];
-                int n_segments = 0;
-                for (int d = 0; d < app->bypass_diode_count && n_segments < STRING_SIM_MAX_SEGMENTS; d++) {
-                    BypassDiode *diode = &app->bypass_diodes[d];
-                    if (diode->string_id != str->id) continue;
-                    int start_order = -1, end_order = -1;
-                    for (int c = 0; c < app->cell_count; c++) {
-                        if (app->cells[c].id == diode->start_cell_id) start_order = app->cells[c].order_in_string;
-                        if (app->cells[c].id == diode->end_cell_id) end_order = app->cells[c].order_in_string;
-                    }
-                    if (start_order >= 0 && end_order >= 0 && start_order < string_cell_count &&
-                        end_order < string_cell_count) {
-                        segments[n_segments].start_idx = start_order < end_order ? start_order : end_order;
-                        segments[n_segments].end_idx = start_order > end_order ? start_order : end_order;
-                        segments[n_segments].v_drop = preset->bypass_v_drop;
-                        n_segments++;
-                    }
-                }
-
                 StringSimResult sim_result;
-                StringSim_CalcStringIVSegments(cell_traces, string_cell_count, segments, n_segments, &sim_result,
-                                               NULL);
+                int string_cell_count = SolveStringPhysical(app, str, poa_by_cell, &sim_result, &detail, cell_indices);
                 StringSim_ApplySeriesResistance(&sim_result, string_wire_r[s]);
+
+                step_diode_cond += detail.diode_cond_w;
+                step_diode_leak += detail.diode_leak_w;
+                if (detail.max_cell_diss_w > max_hotspot) max_hotspot = detail.max_cell_diss_w;
 
                 // Net of the per-string MPPT converter (consistent with static sim)
                 float string_net = MpptNetPower(app->sim_settings.mppt_type, app->sim_settings.battery_voltage,
                                                 app->sim_settings.mppt_vin_min, &sim_result.iv_trace, NULL, NULL, NULL);
                 instant_power += string_net;
 
-                // Update cell power outputs based on the gross string operating point
+                // Per-cell power at the gross string operating point (negative = reverse biased)
                 for (int i = 0; i < string_cell_count; i++) {
                     int c = cell_indices[i];
-                    if (sim_result.current >= cell_traces[i].Isc) {
-                        app->cells[c].power_output = 0; // bypassed or current-limited
-                    } else {
-                        float v = IVTrace_InterpV(&cell_traces[i], sim_result.current);
-                        app->cells[c].power_output = sim_result.current * v;
-                    }
+                    app->cells[c].power_output = detail.cell_i[i] * detail.cell_v[i];
                     cell_power_this_timestep[c] += app->cells[c].power_output;
                 }
             }
@@ -2726,6 +2674,8 @@ void RunTimeSimulationAnimated(AppState *app) {
         // Energy for this time step = average power * time duration
         float energy_this_timestep = avg_power_this_timestep * dt_hours;
         total_energy += energy_this_timestep;
+        diode_cond_wh += step_diode_cond / (float) HEADING_SAMPLES * dt_hours;
+        diode_leak_wh += step_diode_leak / (float) HEADING_SAMPLES * dt_hours;
 
         // Store in hourly bucket
         int hour_bucket = (int) hour;
@@ -2776,6 +2726,9 @@ void RunTimeSimulationAnimated(AppState *app) {
     app->time_sim_results.total_energy_wh = total_energy;
     app->time_sim_results.average_power_w = total_energy / daylight_hours;
     app->time_sim_results.peak_power_w = peak_power;
+    app->time_sim_results.diode_cond_wh = diode_cond_wh;
+    app->time_sim_results.diode_leak_wh = diode_leak_wh;
+    app->time_sim_results.max_hotspot_w = max_hotspot;
     app->time_sim_results.average_shaded_pct = (total_samples > 0) ? (100.0f * shaded_samples / total_samples) : 0.0f;
 
     app->sim_results.total_power = app->time_sim_results.average_power_w;
@@ -3922,6 +3875,8 @@ bool SaveProject(AppState *app, const char *path) {
             app->sim_settings.ambient_temp, app->sim_settings.mppt_vin_min);
     fprintf(f, "HEADING %.6f\n", app->sim_settings.heading);
     fprintf(f, "WIRING %.6f %.6f\n", app->sim_settings.wire_mohm_per_m, app->sim_settings.wire_lead_m);
+    fprintf(f, "DIODEMODEL %d %.6f %.6f %.6f %.6f\n", app->sim_settings.diode_model, app->sim_settings.rev_rsh,
+            app->sim_settings.rev_vbr, app->sim_settings.rev_a, app->sim_settings.rev_m);
     fprintf(f, "NEXT %d %d %d\n", app->next_cell_id, app->next_string_id, app->next_bypass_diode_id);
 
     fprintf(f, "CELLS %d\n", app->cell_count);
@@ -3985,6 +3940,12 @@ bool LoadProject(AppState *app, const char *path) {
     // Files written before the WIRING line existed load with wiring resistance off
     app->sim_settings.wire_mohm_per_m = 0.0f;
     app->sim_settings.wire_lead_m = 0.0f;
+    // ...and before DIODEMODEL with the default diode / reverse-bias placeholders
+    app->sim_settings.diode_model = 1;
+    app->sim_settings.rev_rsh = 20.0f;
+    app->sim_settings.rev_vbr = 15.0f;
+    app->sim_settings.rev_a = 0.1f;
+    app->sim_settings.rev_m = 3.0f;
 
     char loaded_mesh_path[MAX_PATH_LENGTH] = {0};
     char mesh_name[MAX_PATH_LENGTH] = {0};
@@ -4059,6 +4020,11 @@ bool LoadProject(AppState *app, const char *path) {
             sscanf(line + 8, "%f", &app->sim_settings.heading);
         } else if (strncmp(line, "WIRING ", 7) == 0) {
             sscanf(line + 7, "%f %f", &app->sim_settings.wire_mohm_per_m, &app->sim_settings.wire_lead_m);
+        } else if (strncmp(line, "DIODEMODEL ", 11) == 0) {
+            sscanf(line + 11, "%d %f %f %f %f", &app->sim_settings.diode_model, &app->sim_settings.rev_rsh,
+                   &app->sim_settings.rev_vbr, &app->sim_settings.rev_a, &app->sim_settings.rev_m);
+            if (app->sim_settings.diode_model < 0 || app->sim_settings.diode_model >= DIODE_MODEL_COUNT)
+                app->sim_settings.diode_model = 1;
         } else if (strncmp(line, "MPPT ", 5) == 0) {
             sscanf(line + 5, "%d %f %f %f", &app->sim_settings.mppt_type, &app->sim_settings.battery_voltage,
                    &app->sim_settings.ambient_temp, &app->sim_settings.mppt_vin_min);

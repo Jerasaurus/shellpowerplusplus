@@ -56,6 +56,8 @@ The simulation is a real single-diode IV-curve model, not a cosine-only approxim
 2. `StringSim_CalcStringIV` (or `StringSim_CalcStringIVSegments` for bypass diode segments) sums per-cell voltages at each current sample to get the string IV curve, then sweeps for MPP.
 3. Bypass diodes operate on **segments** (a contiguous range of cells in a string). Multiple segments per string are allowed and may nest — the smallest segment covering a shaded cell is the one that activates. See `BypassDiode` in `app.h` and `SegmentBypass` in `string_sim.h`.
 
+4. Both sims now solve strings through `SolveStringPhysical` (app.c) → `BypassSim_SolveString` (`simulation/bypass_model.c`): cells get a Bishop reverse-bias branch (`sim_settings.rev_*`), diodes a current/temperature-dependent forward drop and leakage from `DIODE_MODELS[sim_settings.diode_model]`, and a diode conducts only when the voltage of the cells it spans falls below its drop. Per-cell diode flags become 1-cell segments. `StringSim_CalcStringIV*` remain for other callers (e.g. auto-wire) but use the older Isc rule.
+
 `RunStaticSimulation` is the instant-time path; `RunTimeSimulationAnimated` integrates over a day using `time_samples × heading_samples` from the auto-layout/sim settings.
 
 ### Auto-layout (`auto_layout.c`)
