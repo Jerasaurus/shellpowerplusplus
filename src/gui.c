@@ -1227,6 +1227,13 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
     FloatField(app, x, y, "Ambient:", &g_ambient, &app->sim_settings.ambient_temp, 1.0f, -20.0f, 60.0f, "C");
     y += 24;
 
+    // Wiring resistance per string: jumpers between non-adjacent cells + leads (0 = off)
+    static FloatFieldState g_wire_r, g_wire_lead;
+    FloatField(app, x, y, "Wire R:", &g_wire_r, &app->sim_settings.wire_mohm_per_m, 1.0f, 0.0f, 1000.0f, "mOhm/m");
+    y += 24;
+    FloatField(app, x, y, "Leads:", &g_wire_lead, &app->sim_settings.wire_lead_m, 1.0f, 0.0f, 100.0f, "m/str");
+    y += 24;
+
     // MPPT converter model (per-string boost efficiency; see MPPT_NOTES.md)
     GuiLabel((Rectangle) {x, y, 50, 20}, "MPPT:");
     GuiToggleGroup((Rectangle) {x + 55, y, (w - 55 - 4) / 3, 20}, "None;Photon;TPEE", &app->sim_settings.mppt_type);
@@ -1242,7 +1249,10 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
         FloatField(app, x, y, "Vin min:", &g_vinmin, &app->sim_settings.mppt_vin_min, 1.0f, 0.0f, 500.0f, "V");
         y += 24;
         if (app->sim_settings.mppt_type == MPPT_TPEE) {
-            GuiLabel((Rectangle) {x, y, w, 20}, "TPEE curve is a PLACEHOLDER");
+            float vb = app->sim_settings.battery_voltage;
+            GuiLabel((Rectangle) {x, y, w, 20},
+                     (vb < 30.0f || vb > 175.0f) ? "SEC-B175-10A: battery must be 30-175 V"
+                                                 : "SEC-B175-10A: Vin 6V-0.97*Vbatt, 10A max");
             y += 20;
         }
     }
@@ -1295,6 +1305,20 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
                      app->sim_results.sun_altitude, app->sim_results.sun_azimuth);
             GuiLabel((Rectangle) {x, y, w, 55}, results);
             y += 60;
+
+            if (app->sim_settings.wire_mohm_per_m > 0) {
+                snprintf(results, sizeof(results), "Wiring loss: %.2f W (included)", app->sim_results.wire_loss_w);
+                GuiLabel((Rectangle) {x, y, w, 20}, results);
+                y += 20;
+                for (int s = 0; s < app->string_count && s < 6; s++) {
+                    CellString *str = &app->strings[s];
+                    snprintf(results, sizeof(results), " S%d: jumpers %.2fm R %.0fmOhm -> %.2fW", str->id,
+                             str->wire_jumper_m, str->wire_res_ohm * 1000.0f, str->wire_loss_w);
+                    GuiLabel((Rectangle) {x, y, w, 18}, results);
+                    y += 18;
+                }
+                y += 6;
+            }
 
             if (app->sim_settings.mppt_type != MPPT_NONE) {
                 snprintf(results, sizeof(results), "Into battery: %.1f W", app->sim_results.net_power);

@@ -78,16 +78,24 @@ const CellPreset CELL_PRESETS[] = {
         .bypass_v_drop = 0.7f
     },
     {
-        .name = "LONGi M10 Half-Cut",
-        .width = 0.182f,
-        .height = 0.091f,
-        .efficiency = 0.228f,
-        .voc = 0.69f,
-        .isc = 6.9f,
-        .vmp = 0.58f,
-        .imp = 6.5f,
-        .n_ideal = 1.2f,
-        .series_r = 0.004f,
+        // Team cell sheet (top 28.5% bin), half-cut 96.3 x 182.3 mm. The sheet's
+        // table is per full 182.3 x 192.6 mm wafer (10.01 W, Impp 14.889 A,
+        // Isc 15.421 A), so current/power are halved here; voltages are unchanged.
+        // n_ideal/series_r are fitted so this sim's simplified diode curve hits the
+        // sheet's MPP (0.672 V, 7.44 A, 5.00 W, FF 86.3%); n < 1 is an effective
+        // value for that simplified model, not a physical ideality factor.
+        // Note: the sim's temperature coefficients are still the generic
+        // -0.27 %/K Voc, +0.05 %/K Isc (sheet: -0.245 %/K, +0.06 %/K).
+        .name = "LONGi 182x96 Half-Cut 28.5%",
+        .width = 0.1823f,
+        .height = 0.0963f,
+        .efficiency = 0.285f,
+        .voc = 0.752f,
+        .isc = 7.71f,
+        .vmp = 0.672f,
+        .imp = 7.44f,
+        .n_ideal = 0.91f,
+        .series_r = 0.0001f,
         .bypass_v_drop = 0.35f
     }
 };
@@ -97,12 +105,53 @@ const int CELL_PRESET_COUNT = sizeof(CELL_PRESETS) / sizeof(CELL_PRESETS[0]);
 // MPPT converter models (formulas + provenance in MPPT_NOTES.md)
 //------------------------------------------------------------------------------
 
-// ponytail: PLACEHOLDER TPEE curve - swap for datasheet points when the user provides them
-static const float TPEE_CURVE[][2] = {
-    {1.0f, 0.990f}, {1.5f, 0.985f}, {2.0f, 0.978f}, {3.0f, 0.965f}, {4.0f, 0.950f}, {5.0f, 0.935f},
+// TPEE SEC-B175-10A (datasheet rev4). Limits: Vout 30-175 V, Vin 6 V .. 0.97*Vout,
+// Iin 0-10 A. Losses are read off the datasheet's "Power Loss" charts (p.3) at
+// screen resolution, so treat them as +/-0.3 W: rows = Vout 120/160 V x Vin
+// 30 V / 50-90 V (the 50, 70, 90 V curves nearly coincide, so they are averaged),
+// columns = input current. Check: 120 V out, 90 V in, 6 A -> 99.2 % (matches the
+// efficiency chart); extrapolated to 175 V out, 10 A -> ~11.5 W vs the 11 W the
+// datasheet quotes. Refine these numbers if you digitize the charts properly.
+#define TPEE_VOUT_MIN 30.0f
+#define TPEE_VOUT_MAX 175.0f
+#define TPEE_VIN_MIN 6.0f
+#define TPEE_VIN_MAX_FRAC 0.97f
+#define TPEE_IIN_MAX 10.0f
+static const float TPEE_LOSS_I[] = {0.5f, 2.0f, 4.0f, 6.0f, 8.0f, 10.0f};
+static const float TPEE_LOSS_W[2][2][6] = {
+    // Vout = 120 V: Vin 30 V, Vin 50-90 V
+    {{1.30f, 1.90f, 2.70f, 3.70f, 5.10f, 7.00f}, {1.55f, 2.00f, 3.00f, 4.10f, 5.90f, 8.10f}},
+    // Vout = 160 V
+    {{2.00f, 2.60f, 3.90f, 5.30f, 7.00f, 9.00f}, {3.00f, 3.00f, 4.30f, 6.00f, 8.00f, 10.60f}},
 };
-static const int TPEE_CURVE_N = sizeof(TPEE_CURVE) / sizeof(TPEE_CURVE[0]);
 
+static float TpeeLossRow(const float *row, float iin) {
+    if (iin <= TPEE_LOSS_I[0])
+        return row[0]; // below the lowest chart point: fixed (switching/control) losses dominate
+    for (int k = 1; k < 6; k++) {
+        if (iin <= TPEE_LOSS_I[k]) {
+            float t = (iin - TPEE_LOSS_I[k - 1]) / (TPEE_LOSS_I[k] - TPEE_LOSS_I[k - 1]);
+            return row[k - 1] + t * (row[k] - row[k - 1]);
+        }
+    }
+    return row[5];
+}
+
+// Converter power loss (W) at an operating point: linear in Iin, linear in Vin
+// between 30 and 70 V (clamped outside), linear in Vout through 120/160 V
+// (extrapolated over 30-175 V, floored at 0).
+float TpeeLossW(float vin, float iin, float vout) {
+    float tv = (vin - 30.0f) / 40.0f;
+    tv = tv < 0 ? 0 : (tv > 1 ? 1 : tv);
+    float l120 = TpeeLossRow(TPEE_LOSS_W[0][0], iin) * (1 - tv) + TpeeLossRow(TPEE_LOSS_W[0][1], iin) * tv;
+    float l160 = TpeeLossRow(TPEE_LOSS_W[1][0], iin) * (1 - tv) + TpeeLossRow(TPEE_LOSS_W[1][1], iin) * tv;
+    float loss = l120 + (vout - 120.0f) / 40.0f * (l160 - l120);
+    return loss > 0 ? loss : 0;
+}
+
+// Boost-ratio-only efficiency, kept for callers that have no operating point.
+// For TPEE it evaluates the loss model at Vout = 120 V and Iin = 6 A, so it is
+// only indicative; MpptNetPower uses the full operating-point model instead.
 float MpptEfficiency(int mppt_type, float boost_ratio) {
     if (mppt_type == MPPT_NONE)
         return 1.0f;
@@ -114,21 +163,16 @@ float MpptEfficiency(int mppt_type, float boost_ratio) {
         return eff > 0 ? eff : 0; // linear fit extrapolates negative at extreme boost
     }
 
-    // TPEE: piecewise linear over the curve, clamped at the ends
-    if (boost_ratio <= TPEE_CURVE[0][0])
-        return TPEE_CURVE[0][1];
-    for (int i = 1; i < TPEE_CURVE_N; i++) {
-        if (boost_ratio <= TPEE_CURVE[i][0]) {
-            float t = (boost_ratio - TPEE_CURVE[i - 1][0]) / (TPEE_CURVE[i][0] - TPEE_CURVE[i - 1][0]);
-            return TPEE_CURVE[i - 1][1] + t * (TPEE_CURVE[i][1] - TPEE_CURVE[i - 1][1]);
-        }
-    }
-    return TPEE_CURVE[TPEE_CURVE_N - 1][1];
+    float vin = 120.0f / boost_ratio, iin = 6.0f;
+    float pin = vin * iin;
+    float eff = 1.0f - TpeeLossW(vin, iin, 120.0f) / pin;
+    return eff > 0 ? eff : 0;
 }
 
 // Net-of-converter operating point: a boost converter's efficiency depends on the
-// operating voltage, so the best point maximizes P*eff, not P. Vmp above Vbatt is
-// unreachable for a boost-only converter - it sits at Vin = Vbatt instead.
+// operating point, so the best point maximizes delivered power, not panel power.
+// Vmp above the converter's input ceiling is unreachable for a boost-only converter -
+// it sits at the ceiling instead (Vbatt for Photon, 0.97*Vbatt for TPEE).
 float MpptNetPower(int mppt_type, float vbatt, float vin_min, const IVTrace *trace, float *out_v, float *out_i,
                    float *out_eff) {
     if (mppt_type == MPPT_NONE || trace->n_samples < 2) {
@@ -138,23 +182,44 @@ float MpptNetPower(int mppt_type, float vbatt, float vin_min, const IVTrace *tra
         return trace->Vmp * trace->Imp;
     }
 
+    bool tpee = (mppt_type == MPPT_TPEE);
+    if (tpee && (vbatt < TPEE_VOUT_MIN || vbatt > TPEE_VOUT_MAX)) {
+        // Outside the SEC-B175-10A output range: the converter can't run
+        if (out_v) *out_v = 0;
+        if (out_i) *out_i = 0;
+        if (out_eff) *out_eff = 0;
+        return 0;
+    }
+    float vin_ceiling = tpee ? TPEE_VIN_MAX_FRAC * vbatt : vbatt;
+    float vin_floor = vin_min;
+    if (tpee && vin_floor < TPEE_VIN_MIN)
+        vin_floor = TPEE_VIN_MIN;
+
     float bestNet = 0, bestV = 0, bestI = 0, bestEff = 1.0f;
     for (int i = 0; i < trace->n_samples; i++) {
         float v = trace->V[i], cur = trace->I[i];
         if (v <= 0.1f)
             continue;
-        if (vin_min > 0 && v < vin_min)
+        if (v > vin_ceiling) {
+            // Unreachable by a boost converter: operate at the input ceiling on the curve
+            v = vin_ceiling;
+            cur = IVTrace_InterpI(trace, vin_ceiling);
+        }
+        if (vin_floor > 0 && v < vin_floor)
             continue; // below the converter's tracking window
-        float eff;
-        if (v > vbatt) {
-            // Unreachable by a boost converter: operate at Vin = Vbatt on the curve
-            v = vbatt;
-            cur = IVTrace_InterpI(trace, vbatt);
-            eff = MpptEfficiency(mppt_type, 1.0f);
+        if (tpee && cur > TPEE_IIN_MAX)
+            continue; // over the input current rating: the tracker settles on a higher-voltage point
+        float pin = v * cur;
+        if (pin <= 0)
+            continue;
+        float net, eff;
+        if (tpee) {
+            net = pin - TpeeLossW(v, cur, vbatt);
+            eff = net / pin;
         } else {
             eff = MpptEfficiency(mppt_type, vbatt / v);
+            net = pin * eff;
         }
-        float net = v * cur * eff;
         if (net > bestNet) {
             bestNet = net;
             bestV = v;
@@ -189,6 +254,43 @@ float ComputeCellIrradiance(float g_setting, float sun_alt_deg, float cos_inc, b
 float CellTempFromIrradiance(float ambient_c, float poa_wm2) {
     // NOCT model: T_cell = T_amb + (NOCT - 20) / 800 * G, NOCT = 45 C
     return ambient_c + (45.0f - 20.0f) / 800.0f * poa_wm2;
+}
+
+// Neighbouring cells are joined by tabbing ribbon, whose resistance is already
+// part of the cell's series_r. Only gaps longer than ~1.5 cell pitches need a
+// separate wire (row ends, jumps between body panels), so only those count.
+float StringWiringResistance(AppState *app, const CellString *str, float *out_jumper_m) {
+    if (out_jumper_m) *out_jumper_m = 0;
+    if (!str || str->cell_count <= 0) return 0;
+
+    float pitch = fmaxf(app->cell.width + app->snap.cell_gap, app->cell.height + app->snap.cell_gap_v);
+    float threshold = 1.5f * pitch;
+
+    float jumper = 0;
+    bool have_prev = false;
+    Vector3 prev = {0};
+    for (int order = 0; order < str->cell_count; order++) {
+        SolarCell *cell = NULL;
+        for (int c = 0; c < app->cell_count; c++) {
+            if (app->cells[c].string_id == str->id && app->cells[c].order_in_string == order) {
+                cell = &app->cells[c];
+                break;
+            }
+        }
+        if (!cell) continue;
+        Vector3 pos = CellGetWorldPosition(app, cell);
+        if (have_prev) {
+            float d = Vector3Distance(prev, pos);
+            if (d > threshold) jumper += d; // straight line: a lower bound on the real routed length
+        }
+        prev = pos;
+        have_prev = true;
+    }
+
+    if (out_jumper_m) *out_jumper_m = jumper;
+    if (app->sim_settings.wire_mohm_per_m <= 0) return 0;
+    float lead = app->sim_settings.wire_lead_m > 0 ? app->sim_settings.wire_lead_m : 0;
+    return (jumper + lead) * app->sim_settings.wire_mohm_per_m * 0.001f;
 }
 
 const CellPreset *GetPreset(AppState *app, int index) {
@@ -373,6 +475,8 @@ void AppInit(AppState *app) {
     app->sim_settings.battery_voltage = 120.0f;
     app->sim_settings.mppt_vin_min = 0.0f; // enter the converter's datasheet minimum
     app->sim_settings.ambient_temp = 25.0f;
+    app->sim_settings.wire_mohm_per_m = 0.0f; // off until set; see SimSettings for gauge values
+    app->sim_settings.wire_lead_m = 0.0f;
     app->sim_run = false;
 
     // UI
@@ -2136,6 +2240,7 @@ void RunStaticSimulation(AppState *app) {
     // Reset results
     app->sim_results.total_power = 0;
     app->sim_results.net_power = 0;
+    app->sim_results.wire_loss_w = 0;
     app->sim_results.shaded_count = 0;
 
     // Reset string data
@@ -2262,6 +2367,12 @@ void RunStaticSimulation(AppState *app) {
                                    preset->bypass_v_drop, has_bypass, &sim_result);
         }
 
+        // Wiring resistance: shifts the whole string curve before the MPPT picks a point
+        str->wire_res_ohm = StringWiringResistance(app, str, &str->wire_jumper_m);
+        StringSim_ApplySeriesResistance(&sim_result, str->wire_res_ohm);
+        str->wire_loss_w = sim_result.current * sim_result.current * str->wire_res_ohm;
+        app->sim_results.wire_loss_w += str->wire_loss_w;
+
         str->total_power = sim_result.power_out;
         str->string_current = sim_result.current;
         str->string_voltage = sim_result.voltage;
@@ -2384,6 +2495,14 @@ void RunTimeSimulationAnimated(AppState *app) {
     float *string_energy = (float *) calloc(app->string_count, sizeof(float));
     if (!cell_energy)
         return;
+
+    // Wiring resistance depends only on geometry: compute once per string
+    float string_wire_r[MAX_STRINGS] = {0};
+    for (int s = 0; s < app->string_count; s++) {
+        CellString *str = &app->strings[s];
+        str->wire_res_ohm = StringWiringResistance(app, str, &str->wire_jumper_m);
+        string_wire_r[s] = str->wire_res_ohm;
+    }
 
     float total_energy = 0.0f;
     float peak_power = 0.0f;
@@ -2527,6 +2646,7 @@ void RunTimeSimulationAnimated(AppState *app) {
                 StringSimResult sim_result;
                 StringSim_CalcStringIVSegments(cell_traces, string_cell_count, segments, n_segments, &sim_result,
                                                NULL);
+                StringSim_ApplySeriesResistance(&sim_result, string_wire_r[s]);
 
                 // Net of the per-string MPPT converter (consistent with static sim)
                 float string_net = MpptNetPower(app->sim_settings.mppt_type, app->sim_settings.battery_voltage,
@@ -3801,6 +3921,7 @@ bool SaveProject(AppState *app, const char *path) {
     fprintf(f, "MPPT %d %.6f %.6f %.6f\n", app->sim_settings.mppt_type, app->sim_settings.battery_voltage,
             app->sim_settings.ambient_temp, app->sim_settings.mppt_vin_min);
     fprintf(f, "HEADING %.6f\n", app->sim_settings.heading);
+    fprintf(f, "WIRING %.6f %.6f\n", app->sim_settings.wire_mohm_per_m, app->sim_settings.wire_lead_m);
     fprintf(f, "NEXT %d %d %d\n", app->next_cell_id, app->next_string_id, app->next_bypass_diode_id);
 
     fprintf(f, "CELLS %d\n", app->cell_count);
@@ -3861,6 +3982,9 @@ bool LoadProject(AppState *app, const char *path) {
     app->active_string_id = -1;
     app->placing_bypass_diode = false;
     app->bypass_diode_start_cell = -1;
+    // Files written before the WIRING line existed load with wiring resistance off
+    app->sim_settings.wire_mohm_per_m = 0.0f;
+    app->sim_settings.wire_lead_m = 0.0f;
 
     char loaded_mesh_path[MAX_PATH_LENGTH] = {0};
     char mesh_name[MAX_PATH_LENGTH] = {0};
@@ -3933,6 +4057,8 @@ bool LoadProject(AppState *app, const char *path) {
                    &app->sim_settings.irradiance);
         } else if (strncmp(line, "HEADING ", 8) == 0) {
             sscanf(line + 8, "%f", &app->sim_settings.heading);
+        } else if (strncmp(line, "WIRING ", 7) == 0) {
+            sscanf(line + 7, "%f %f", &app->sim_settings.wire_mohm_per_m, &app->sim_settings.wire_lead_m);
         } else if (strncmp(line, "MPPT ", 5) == 0) {
             sscanf(line + 5, "%d %f %f %f", &app->sim_settings.mppt_type, &app->sim_settings.battery_voltage,
                    &app->sim_settings.ambient_temp, &app->sim_settings.mppt_vin_min);

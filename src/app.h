@@ -100,6 +100,9 @@ typedef struct {
     float boost_ratio;    // VBattery / string Vmp (per-string MPPT)
     float mppt_eff;       // Converter efficiency at that boost ratio
     float net_power;      // total_power * mppt_eff (into the battery)
+    float wire_jumper_m;  // Wire length between non-adjacent consecutive cells (m)
+    float wire_res_ohm;   // Lumped wiring resistance used by the sim (ohm)
+    float wire_loss_w;    // I^2 R wiring loss at the string's operating point (W)
 } CellString;
 
 // Bypass diode segment - bypasses cells between start and end (inclusive)
@@ -145,6 +148,11 @@ typedef struct {
     float battery_voltage; // Pack voltage for boost ratio
     float mppt_vin_min; // Converter minimum input voltage (V); 0 = unconstrained
     float ambient_temp; // Ambient air temperature (C); cell temp via NOCT model
+    // Wiring resistance (0 = off). Applied per string as one lumped series R:
+    // (jumper length between non-adjacent consecutive cells + lead length) * R/m.
+    // Copper at 20 C: 18 AWG ~21, 16 AWG ~13.2, 14 AWG ~8.3, 12 AWG ~5.2 mOhm/m.
+    float wire_mohm_per_m; // Conductor resistance per metre of wire (mOhm/m)
+    float wire_lead_m;     // Total length of both string leads to the MPPT, per string (m)
 } SimSettings;
 
 // Auto-layout settings
@@ -208,6 +216,7 @@ typedef struct {
 typedef struct {
     float total_power;
     float net_power; // Wired strings' power after MPPT conversion (into battery)
+    float wire_loss_w; // Total I^2 R wiring loss across strings (W, already deducted)
     float shaded_percentage;
     int shaded_count;
     Vector3 sun_direction;
@@ -439,6 +448,10 @@ void RunAutoWireSweep(AppState *app); // net-power vs string count report
 // MPPT converter efficiency at a given boost ratio (models in MPPT_NOTES.md)
 float MpptEfficiency(int mppt_type, float boost_ratio);
 
+// TPEE SEC-B175-10A converter loss (W) at an input operating point and output
+// (battery) voltage, from the datasheet's power-loss charts.
+float TpeeLossW(float vin, float iin, float vout);
+
 // Net power into the battery for a solved string IV trace: picks the operating
 // point that maximizes P * eff(Vbatt/V) (not the gross MPP), handles Vmp > Vbatt
 // for boost-only converters. Outputs the operating point if pointers non-NULL.
@@ -453,6 +466,13 @@ float ComputeCellIrradiance(float g_setting, float sun_alt_deg, float cos_inc, b
 
 // NOCT cell temperature (C) from ambient and plane-of-array irradiance
 float CellTempFromIrradiance(float ambient_c, float poa_wm2);
+
+// Lumped wiring resistance (ohm) for one string from sim_settings.wire_*:
+// consecutive cells (by order_in_string) farther apart than ~1.5 cell pitches
+// count as a jumper of their straight-line centre distance, plus the lead
+// length. Returns 0 when wire_mohm_per_m is 0. out_jumper_m may be NULL.
+// Call once per string per run and pass the result to StringSim_ApplySeriesResistance.
+float StringWiringResistance(AppState *app, const CellString *str, float *out_jumper_m);
 
 // Snap-grid plane basis used by wiring/export (auto_wire.c)
 void WireGridBasis(AppState *app, Vector3 *t1, Vector3 *t2);

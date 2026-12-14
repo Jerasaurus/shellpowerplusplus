@@ -320,3 +320,28 @@ void StringSim_CalcStringIVSegments(const IVTrace *cell_traces, int n_cells,
         }
     }
 }
+
+void StringSim_ApplySeriesResistance(StringSimResult *result, float r_ohm) {
+    if (r_ohm <= 0) return;
+    IVTrace *t = &result->iv_trace;
+    if (t->n_samples < 1) return;
+
+    float max_power = 0;
+    int mp_idx = 0;
+    for (int i = 0; i < t->n_samples; i++) {
+        float v = t->V[i] - t->I[i] * r_ohm;
+        t->V[i] = v > 0 ? v : 0;
+        float p = t->I[i] * t->V[i];
+        if (p > max_power) {
+            max_power = p;
+            mp_idx = i;
+        }
+    }
+
+    t->Voc = t->V[0]; // I = 0 sample: no resistive drop
+    t->Imp = t->I[mp_idx];
+    t->Vmp = t->V[mp_idx];
+    result->power_out = max_power;
+    result->voltage = t->V[mp_idx];
+    result->current = t->I[mp_idx];
+}

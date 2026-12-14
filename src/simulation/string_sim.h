@@ -85,4 +85,10 @@ void StringSim_CalcStringIVSegments(const IVTrace *cell_traces, int n_cells,
                                      const SegmentBypass *segments, int n_segments,
                                      StringSimResult *result, bool *segment_bypassed);
 
+// Add a lumped series resistance (wiring between cells and to the MPPT) to an
+// already-solved string: V(I) -> V(I) - I*R on every sample, then re-pick the MPP.
+// Call it after StringSim_CalcStringIV / StringSim_CalcStringIVSegments and
+// before MPPT conversion. r_ohm <= 0 leaves the result unchanged.
+void StringSim_ApplySeriesResistance(StringSimResult *result, float r_ohm);
+
 #endif // STRING_SIM_H
