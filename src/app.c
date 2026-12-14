@@ -351,6 +351,32 @@ static int SolveStringPhysical(AppState *app, const CellString *str, const float
     return n;
 }
 
+float SimAllStringsNetPower(AppState *app, const float *poa_by_cell, const float *wire_r, float *diode_cond_w,
+                            float *diode_leak_w, float *hotspot_w) {
+    float net = 0;
+    static BypassDetail detail;
+    int cell_indices[MAX_CELLS_PER_STRING];
+    for (int s = 0; s < app->string_count; s++) {
+        CellString *str = &app->strings[s];
+        if (str->cell_count == 0) continue;
+        StringSimResult r;
+        SolveStringPhysical(app, str, poa_by_cell, &r, &detail, cell_indices);
+        if (wire_r) StringSim_ApplySeriesResistance(&r, wire_r[s]);
+        net += MpptNetPower(app->sim_settings.mppt_type, app->sim_settings.battery_voltage,
+                            app->sim_settings.mppt_vin_min, &r.iv_trace, NULL, NULL, NULL);
+        if (diode_cond_w) *diode_cond_w += detail.diode_cond_w;
+        if (diode_leak_w) *diode_leak_w += detail.diode_leak_w;
+        if (hotspot_w && detail.max_cell_diss_w > *hotspot_w) *hotspot_w = detail.max_cell_diss_w;
+    }
+    // Unwired cells: simple area x efficiency, as in the time sim
+    CellPreset *preset = &app->cell;
+    float area = preset->width * preset->height;
+    for (int c = 0; c < app->cell_count; c++) {
+        if (app->cells[c].string_id < 0) net += poa_by_cell[c] * area * preset->efficiency;
+    }
+    return net;
+}
+
 const CellPreset *GetPreset(AppState *app, int index) {
     if (index >= 0 && index < CELL_PRESET_COUNT)
         return &CELL_PRESETS[index];
@@ -535,6 +561,8 @@ void AppInit(AppState *app) {
     app->sim_settings.ambient_temp = 25.0f;
     app->sim_settings.wire_mohm_per_m = 0.0f; // off until set; see SimSettings for gauge values
     app->sim_settings.wire_lead_m = 0.0f;
+    app->sim_settings.tz_hours = -99.0f; // derive from longitude (route sim sets ACST explicitly)
+    RouteSimDefaults(&app->route_settings);
     app->sim_settings.diode_model = 1; // PMEG045T100EPE reference Schottky
     app->sim_settings.rev_rsh = 20.0f; // cell sheet minimum; placeholder until reverse I-V is measured
     app->sim_settings.rev_vbr = 15.0f; // generic c-Si placeholder
@@ -2188,7 +2216,7 @@ Vector3 CalculateSunDirection(SimSettings *s, float *out_alt, float *out_az) {
     // Calculate timezone offset from longitude (approximate standard timezone)
     // Each 15 degrees of longitude = 1 hour timezone difference
     // This assumes standard time (not daylight saving)
-    float timezone_offset = roundf(s->longitude / 15.0f); // hours from UTC
+    float timezone_offset = (s->tz_hours > -50.0f) ? s->tz_hours : roundf(s->longitude / 15.0f); // hours from UTC
 
     // Convert local clock time to solar time
     // Solar time = clock time + 4*(longitude - timezone*15) + equation_of_time
@@ -3875,6 +3903,15 @@ bool SaveProject(AppState *app, const char *path) {
             app->sim_settings.ambient_temp, app->sim_settings.mppt_vin_min);
     fprintf(f, "HEADING %.6f\n", app->sim_settings.heading);
     fprintf(f, "WIRING %.6f %.6f\n", app->sim_settings.wire_mohm_per_m, app->sim_settings.wire_lead_m);
+    {
+        RouteSimSettings *rs = &app->route_settings;
+        fprintf(f, "ROUTESIM %.3f %d %d %.3f %d %.3f %.3f", rs->speed_kmh, rs->use_profile ? 1 : 0,
+                rs->static_charging ? 1 : 0, rs->tilt_max_deg, rs->skip_day1_morning ? 1 : 0, rs->tz_hours,
+                rs->step_min);
+        for (int h = 0; h < ROUTE_PROFILE_HOURS; h++) fprintf(f, " %.3f", rs->profile_kmh[h]);
+        fprintf(f, "\n");
+        if (app->route_path[0]) fprintf(f, "ROUTEPATH %s\n", app->route_path);
+    }
     fprintf(f, "DIODEMODEL %d %.6f %.6f %.6f %.6f\n", app->sim_settings.diode_model, app->sim_settings.rev_rsh,
             app->sim_settings.rev_vbr, app->sim_settings.rev_a, app->sim_settings.rev_m);
     fprintf(f, "NEXT %d %d %d\n", app->next_cell_id, app->next_string_id, app->next_bypass_diode_id);
@@ -3940,6 +3977,9 @@ bool LoadProject(AppState *app, const char *path) {
     // Files written before the WIRING line existed load with wiring resistance off
     app->sim_settings.wire_mohm_per_m = 0.0f;
     app->sim_settings.wire_lead_m = 0.0f;
+    // ...before ROUTESIM with route defaults and the built-in route
+    RouteSimDefaults(&app->route_settings);
+    LoadRouteCSV(app, NULL);
     // ...and before DIODEMODEL with the default diode / reverse-bias placeholders
     app->sim_settings.diode_model = 1;
     app->sim_settings.rev_rsh = 20.0f;
@@ -4020,6 +4060,26 @@ bool LoadProject(AppState *app, const char *path) {
             sscanf(line + 8, "%f", &app->sim_settings.heading);
         } else if (strncmp(line, "WIRING ", 7) == 0) {
             sscanf(line + 7, "%f %f", &app->sim_settings.wire_mohm_per_m, &app->sim_settings.wire_lead_m);
+        } else if (strncmp(line, "ROUTESIM ", 9) == 0) {
+            RouteSimSettings *rs = &app->route_settings;
+            int up = 0, st = 0, sk = 0, consumed = 0;
+            if (sscanf(line + 9, "%f %d %d %f %d %f %f%n", &rs->speed_kmh, &up, &st, &rs->tilt_max_deg, &sk,
+                       &rs->tz_hours, &rs->step_min, &consumed) >= 7) {
+                rs->use_profile = up != 0;
+                rs->static_charging = st != 0;
+                rs->skip_day1_morning = sk != 0;
+                const char *p = line + 9 + consumed;
+                for (int h = 0; h < ROUTE_PROFILE_HOURS; h++) {
+                    int n = 0;
+                    if (sscanf(p, "%f%n", &rs->profile_kmh[h], &n) != 1) break;
+                    p += n;
+                }
+            }
+        } else if (strncmp(line, "ROUTEPATH ", 10) == 0) {
+            char rp[MAX_PATH_LENGTH] = {0};
+            strncpy(rp, line + 10, sizeof(rp) - 1);
+            rp[strcspn(rp, "\r\n")] = 0;
+            if (!LoadRouteCSV(app, rp)) SetStatus(app, "Route file not found: %s (using built-in route)", rp);
         } else if (strncmp(line, "DIODEMODEL ", 11) == 0) {
             sscanf(line + 11, "%d %f %f %f %f", &app->sim_settings.diode_model, &app->sim_settings.rev_rsh,
                    &app->sim_settings.rev_vbr, &app->sim_settings.rev_a, &app->sim_settings.rev_m);

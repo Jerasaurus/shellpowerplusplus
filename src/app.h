@@ -140,6 +140,9 @@ typedef enum { MPPT_NONE = 0, MPPT_PHOTON, MPPT_TPEE } MpptType;
 typedef struct {
     float latitude; // degrees
     float longitude; // degrees
+    // Clock time zone (hours from UTC). <= -50 = derive from longitude (old behaviour,
+    // which gives +9 on the race route; NT and SA actually run on +9.5 in August).
+    float tz_hours;
     int year;
     int month;
     int day;
@@ -239,6 +242,31 @@ typedef struct {
     float sun_azimuth;
     bool is_daytime;
 } SimResults;
+// Route simulation (route_sim.c): drive the Darwin-Adelaide route with road headings
+#define ROUTE_PROFILE_HOURS 9 // average speed for 08-09, 09-10, ... 16-17
+#define ROUTE_MAX_DAYS 8
+typedef struct {
+    float speed_kmh;                         // constant cruise speed
+    bool use_profile;                        // use profile_kmh instead of speed_kmh
+    float profile_kmh[ROUTE_PROFILE_HOURS];  // hourly average speeds (km/h), 08:00-17:00
+    bool static_charging;                    // charge sunrise-08:00 and 17:00-sunset
+    float tilt_max_deg;                      // static-charging roll toward the sun (0 = flat)
+    bool skip_day1_morning;                  // no static charging before the Darwin start
+    float tz_hours;                          // clock zone for race times (ACST = 9.5)
+    float step_min;                          // time step (minutes)
+} RouteSimSettings;
+
+typedef struct {
+    bool valid;
+    bool finished;           // reached Adelaide within ROUTE_MAX_DAYS
+    int days;                // race days used
+    float finish_hour;       // clock time of arrival on the last day
+    float km;                // distance covered
+    float total_wh, drive_wh, static_wh, stop_wh; // net energy into the battery by activity
+    float day_wh[ROUTE_MAX_DAYS];
+    float diode_cond_wh, diode_leak_wh, max_hotspot_w;
+} RouteSimResults;
+
 typedef struct TimeSimResults {
     float total_energy_wh; // Total energy over the day (Watt-hours)
     float average_power_w; // Average power over daylight hours
@@ -313,6 +341,14 @@ typedef struct {
     // Auto-wire
     AutoWireSettings auto_wire;
     char sweep_report[1024]; // Last string-count sweep result (shown in Wire panel)
+
+    // Route simulation
+    RouteSimSettings route_settings;
+    RouteSimResults route_results;
+    char route_report[1024];   // speed-sweep table (Sim panel)
+    char route_path[MAX_PATH_LENGTH]; // custom route CSV ("" = built-in Darwin-Adelaide)
+    void *route_points;        // loaded custom route (RoutePoint array, owned by route_sim.c)
+    int route_point_count;
 
     // Snap settings
     SnapSettings snap;
@@ -491,6 +527,19 @@ float CellTempFromIrradiance(float ambient_c, float poa_wm2);
 // length. Returns 0 when wire_mohm_per_m is 0. out_jumper_m may be NULL.
 // Call once per string per run and pass the result to StringSim_ApplySeriesResistance.
 float StringWiringResistance(AppState *app, const CellString *str, float *out_jumper_m);
+
+// Net power into the battery from every string (physical bypass model, wiring
+// resistance wire_r[s], MPPT) plus unwired cells, for a per-cell irradiance array
+// indexed like app->cells. Adds diode losses (W) and raises *hotspot_w if larger.
+float SimAllStringsNetPower(AppState *app, const float *poa_by_cell, const float *wire_r, float *diode_cond_w,
+                            float *diode_leak_w, float *hotspot_w);
+
+// Route simulation (route_sim.c)
+void RouteSimDefaults(RouteSimSettings *rs);
+void RunRouteSimulation(AppState *app);   // one run with route_settings
+void RunRouteSpeedSweep(AppState *app);   // 70/80/90 km/h (+ profile) -> route_report
+bool LoadRouteCSV(AppState *app, const char *path);        // lat,lon per line, Darwin -> Adelaide
+bool LoadSpeedProfileCSV(AppState *app, const char *path); // hour,speed_kmh for 8..16
 
 // Snap-grid plane basis used by wiring/export (auto_wire.c)
 void WireGridBasis(AppState *app, Vector3 *t1, Vector3 *t2);

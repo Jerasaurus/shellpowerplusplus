@@ -1522,6 +1522,74 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
         }
     }
 
+    // =========================================================================
+    // ROUTE SIMULATION: Darwin -> Adelaide with road headings
+    // =========================================================================
+    GuiLine((Rectangle) {x, y, w, 1}, NULL);
+    y += 8;
+    GuiLabel((Rectangle) {x, y, w, 20}, "ROUTE (DARWIN-ADELAIDE)");
+    y += 22;
+    {
+        RouteSimSettings *rs = &app->route_settings;
+        GuiLabel((Rectangle) {x, y, w, 18}, app->route_path[0] ? "Route: custom CSV" : "Route: built-in (town waypoints)");
+        y += 20;
+        float bw2 = (w - 4) / 2.0f;
+        if (GuiButton((Rectangle) {x, y, bw2, 22}, "Load route CSV")) {
+            char path[MAX_PATH_LENGTH] = {0};
+            if (OpenFileDialog(path, MAX_PATH_LENGTH, NULL)) {
+                if (LoadRouteCSV(app, path)) SetStatus(app, "Route loaded: %d points", app->route_point_count);
+                else SetStatus(app, "Could not read route CSV (lat,lon per line)");
+            }
+        }
+        if (GuiButton((Rectangle) {x + bw2 + 4, y, bw2, 22}, "Built-in route")) LoadRouteCSV(app, NULL);
+        y += 26;
+
+        static FloatFieldState g_rspeed, g_rtilt, g_rstep;
+        FloatField(app, x, y, "Speed:", &g_rspeed, &rs->speed_kmh, 1.0f, 10.0f, 150.0f, "km/h");
+        y += 24;
+        GuiCheckBox((Rectangle) {x, y, 20, 20}, "Use hourly speed profile", &rs->use_profile);
+        y += 24;
+        if (GuiButton((Rectangle) {x, y, w, 22}, "Load speed profile CSV (hour,km/h)")) {
+            char path[MAX_PATH_LENGTH] = {0};
+            if (OpenFileDialog(path, MAX_PATH_LENGTH, NULL)) {
+                if (LoadSpeedProfileCSV(app, path)) SetStatus(app, "Speed profile loaded");
+                else SetStatus(app, "Could not read speed profile (hour,km/h for 8..16)");
+            }
+        }
+        y += 26;
+        GuiCheckBox((Rectangle) {x, y, 20, 20}, "Static charging (pre-8:00, post-17:00)", &rs->static_charging);
+        y += 24;
+        FloatField(app, x, y, "Tilt max:", &g_rtilt, &rs->tilt_max_deg, 1.0f, 0.0f, 90.0f, "deg");
+        y += 24;
+        FloatField(app, x, y, "Step:", &g_rstep, &rs->step_min, 1.0f, 1.0f, 60.0f, "min");
+        y += 26;
+
+        if (GuiButton((Rectangle) {x, y, w, 28}, "#131#Run Route Simulation")) RunRouteSimulation(app);
+        y += 32;
+        if (GuiButton((Rectangle) {x, y, w, 28}, "#191#Speed Sweep (70/80/90 + profile)")) RunRouteSpeedSweep(app);
+        y += 32;
+
+        RouteSimResults *rr = &app->route_results;
+        if (rr->valid) {
+            char buf[256];
+            snprintf(buf, sizeof(buf),
+                     "Race: %.0f Wh (%.0f drive, %.0f static, %.0f stops)\n%s day %d %02d:%02d, %.0f km\n"
+                     "Diodes: %.1f Wh fwd + %.2f Wh leak; hotspot %.1f W",
+                     rr->total_wh, rr->drive_wh, rr->static_wh, rr->stop_wh, rr->finished ? "Adelaide" : "Stopped",
+                     rr->days, (int)rr->finish_hour, (int)((rr->finish_hour - (int)rr->finish_hour) * 60), rr->km,
+                     rr->diode_cond_wh, rr->diode_leak_wh, rr->max_hotspot_w);
+            GuiLabel((Rectangle) {x, y, w, 54}, buf);
+            y += 58;
+        }
+        if (app->route_report[0]) {
+            int lines = 0;
+            for (const char *c = app->route_report; *c; c++)
+                if (*c == '\n') lines++;
+            GuiLabel((Rectangle) {x, y, w, 18 * lines}, app->route_report);
+            y += 18 * lines + 4;
+        }
+    }
+
     return y;
 }
 void DrawStatusBar(AppState *app) {

@@ -58,6 +58,8 @@ The simulation is a real single-diode IV-curve model, not a cosine-only approxim
 
 4. Both sims now solve strings through `SolveStringPhysical` (app.c) → `BypassSim_SolveString` (`simulation/bypass_model.c`): cells get a Bishop reverse-bias branch (`sim_settings.rev_*`), diodes a current/temperature-dependent forward drop and leakage from `DIODE_MODELS[sim_settings.diode_model]`, and a diode conducts only when the voltage of the cells it spans falls below its drop. Per-cell diode flags become 1-cell segments. `StringSim_CalcStringIV*` remain for other callers (e.g. auto-wire) but use the older Isc rule.
 
+`RunRouteSimulation` / `RunRouteSpeedSweep` (`src/route_sim.c`) drive the Darwin–Adelaide route day by day: heading = road bearing (built-in town waypoints, or a lat,lon CSV), sun from the car's actual location at ACST (`route_settings.tz_hours` = 9.5; `sim_settings.tz_hours` <= -50 keeps the old longitude-rounded zone), 30-min control stops, and optional tilted static charging before 08:00 / after 17:00. Power per step comes from `SimAllStringsNetPower` (same physical model as the other sims).
+
 `RunStaticSimulation` is the instant-time path; `RunTimeSimulationAnimated` integrates over a day using `time_samples × heading_samples` from the auto-layout/sim settings.
 
 ### Auto-layout (`auto_layout.c`)
