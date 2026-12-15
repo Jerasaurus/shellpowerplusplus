@@ -517,7 +517,8 @@ void AppInit(AppState *app) {
     app->cell = CELL_PRESETS[0];
     LoadUserPresets(app);
 
-    // Auto-wire
+    // Auto-wire settings (kept so older code/projects stay compatible; the
+    // auto-wire tool itself is not included in this build)
     app->auto_wire.num_strings = 3;
     app->auto_wire.total_diodes = 9;
     app->auto_wire.max_per_string = 130;
@@ -1921,6 +1922,26 @@ void GridPitch(AppState *app, float *pitchU, float *pitchV) {
     }
 }
 
+void WireGridBasis(AppState *app, Vector3 *t1, Vector3 *t2) {
+    Vector3 normal = app->snap.grid_normal;
+    if (Vector3Length(normal) < 1e-6f)
+        normal = (Vector3){0, 1, 0}; // grid not set yet: horizontal
+    normal = Vector3Normalize(normal);
+
+    // Same construction as ApplyGridSnap / DrawSnapGrid
+    Vector3 ref = (Vector3){0, 0, 1};
+    if (fabsf(Vector3DotProduct(normal, ref)) > 0.9f) {
+        ref = (Vector3){1, 0, 0};
+    }
+    Vector3 a = Vector3Normalize(Vector3CrossProduct(ref, normal));
+    Vector3 b = Vector3Normalize(Vector3CrossProduct(normal, a));
+
+    float rotRad = app->snap.grid_rotation * DEG2RAD;
+    float c = cosf(rotRad), s = sinf(rotRad);
+    *t1 = Vector3Add(Vector3Scale(a, c), Vector3Scale(b, s));
+    *t2 = Vector3Add(Vector3Scale(a, -s), Vector3Scale(b, c));
+}
+
 Vector3 ApplyGridSnap(AppState *app, Vector3 position) {
     if (!app->snap.grid_snap_enabled)
         return position;
@@ -2292,7 +2313,7 @@ bool CheckCellShading(AppState *app, SolarCell *cell, Vector3 sun_dir) {
     ray.direction = sun_dir;
 
     // Check collision with mesh (distance filter rejects grazing self-hits,
-    // matching the time sim and auto-wire sampler)
+    // matching the time sim and route sim)
     RayCollision hit = GetRayCollisionMesh(ray, app->vehicle_mesh, app->vehicle_model.transform);
 
     return hit.hit && hit.distance > 0.02f;

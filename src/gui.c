@@ -968,54 +968,8 @@ int DrawCellPanel(AppState *app, int x, int y, int w) {
 }
 
 int DrawWiringPanel(AppState *app, int x, int y, int w) {
-    GuiLabel((Rectangle) {x, y, w, 20}, "AUTO-WIRE");
+    GuiLabel((Rectangle) {x, y, w, 20}, "SPEC SHEET");
     y += 22;
-
-    GuiLabel((Rectangle) {x, y, 90, 20}, "Strings:");
-    static bool nsEdit = false;
-    if (GuiSpinner((Rectangle) {x + 95, y, w - 95, 20}, NULL, &app->auto_wire.num_strings, 1, MAX_STRINGS, nsEdit))
-        nsEdit = !nsEdit;
-    if (nsEdit) app->gui_text_editing = true;
-    y += 24;
-
-    GuiLabel((Rectangle) {x, y, 90, 20}, "Diodes:");
-    static bool ndEdit = false;
-    if (GuiSpinner((Rectangle) {x + 95, y, w - 95, 20}, NULL, &app->auto_wire.total_diodes, 0, MAX_BYPASS_DIODES,
-                   ndEdit))
-        ndEdit = !ndEdit;
-    if (ndEdit) app->gui_text_editing = true;
-    y += 24;
-
-    GuiLabel((Rectangle) {x, y, 90, 20}, "Max/str:");
-    static bool mpsEdit = false;
-    if (GuiSpinner((Rectangle) {x + 95, y, w - 95, 20}, NULL, &app->auto_wire.max_per_string, 1, 150, mpsEdit))
-        mpsEdit = !mpsEdit;
-    if (mpsEdit) app->gui_text_editing = true;
-    y += 24;
-
-    GuiLabel((Rectangle) {x, y, 90, 20}, "Serpentine:");
-    GuiToggleGroup((Rectangle) {x + 95, y, (w - 95 - 4) / 3, 20}, "Auto;Rows;Cols", &app->auto_wire.orientation);
-    y += 24;
-
-    if (GuiButton((Rectangle) {x, y, w, 25}, "#211#Auto-Wire + Bypass")) {
-        RunAutoWire(app);
-    }
-    y += 28;
-
-    // Net-power vs string count trade study (uses the MPPT model from the Sim tab)
-    if (GuiButton((Rectangle) {x, y, w, 25}, "#191#Sweep String Counts")) {
-        RunAutoWireSweep(app);
-    }
-    y += 28;
-
-    if (app->sweep_report[0]) {
-        int lines = 0;
-        for (const char *c = app->sweep_report; *c; c++)
-            if (*c == '\n')
-                lines++;
-        GuiLabel((Rectangle) {x, y, w, 18 * lines}, app->sweep_report);
-        y += 18 * lines + 4;
-    }
 
     // Build-document export: layout + string order + polarity + diode junctions
     if (GuiButton((Rectangle) {x, y, w, 25}, "#02#Export Spec Sheet (SVG)")) {

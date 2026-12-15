@@ -153,7 +153,6 @@ set(SOURCES
     src/main.c
     src/app.c
     src/auto_layout.c
-    src/auto_wire.c
     src/export_spec.c
     src/camera.c
     src/stl_loader.c

@@ -458,6 +458,7 @@ int FindCellNearRay(AppState *app, Ray ray, float *out_distance);
 void UpdateCellVisuals(AppState *app);
 Vector3 CellGetWorldPosition(AppState *app, SolarCell *cell);
 Vector3 CellGetWorldNormal(AppState *app, SolarCell *cell);
+Vector3 CellGetWorldTangent(AppState *app, SolarCell *cell);
 Vector3 PlacementTangent(AppState *app, Vector3 world_normal);
 float ComputeSurfaceLift(AppState *app, Vector3 pos, Vector3 normal, Vector3 tangent);
 float CellLift(SolarCell *cell);
@@ -515,10 +516,6 @@ bool IsValidSurface(AppState *app, Vector3 position, Vector3 normal);
 void DrawAutoLayoutPreview(AppState *app);
 void RunHeightBoundsEditor(AppState *app);
 
-// Auto-wire (auto_wire.c): serpentine strings + simulation-driven bypass placement
-void RunAutoWire(AppState *app);
-void RunAutoWireSweep(AppState *app); // net-power vs string count report
-
 // MPPT converter efficiency at a given boost ratio (models in MPPT_NOTES.md)
 float MpptEfficiency(int mppt_type, float boost_ratio);
 
@@ -572,7 +569,9 @@ bool RouteSimCore(AppState *app, bool use_profile, float const_kmh, RouteSimResu
 // Replaces all existing diodes; writes a summary to diode_opt_report.
 void RunDiodeOptimizer(AppState *app);
 
-// Snap-grid plane basis used by wiring/export (auto_wire.c)
+// Snap-grid plane basis (unit tangents along the grid's U and V axes, including
+// grid_rotation), the same basis ApplyGridSnap uses. Used by origin snapping and
+// the spec-sheet export.
 void WireGridBasis(AppState *app, Vector3 *t1, Vector3 *t2);
 
 // Array wiring specification sheet (export_spec.c)
