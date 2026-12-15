@@ -1354,7 +1354,7 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
     static FloatFieldState g_rtilt, g_rstep;
     FloatField(app, x, y, "Tilt max:", &g_rtilt, &rs->tilt_max_deg, 1.0f, 0.0f, 90.0f, "deg");
     y += 24;
-    FloatField(app, x, y, "Step:", &g_rstep, &rs->step_min, 1.0f, 1.0f, 60.0f, "min");
+    FloatField(app, x, y, "Step:", &g_rstep, &rs->step_min, 1.0f, 1.0f, 120.0f, "min");
     y += 26;
 
     SectionHeader(x, &y, w, "ELECTRICAL");

@@ -102,7 +102,7 @@ void RouteSimDefaults(RouteSimSettings *rs) {
     rs->tilt_max_deg = 75.0f;
     rs->skip_day1_morning = true;
     rs->tz_hours = 9.5f; // ACST: NT, and SA before daylight saving starts in October
-    rs->step_min = 10.0f;
+    rs->step_min = 60.0f; // hourly: plenty for race energy (minutes matter only near sunrise/sunset)
     rs->use_log = true;     // follow the race plan
     rs->use_weather = true; // NASA POWER clear-sky weather
 }
@@ -528,7 +528,7 @@ static bool RouteSimLog(AppState *app, const RouteLogRow *rows, int nrows, const
                         RouteSimResults *out, const char *label, bool draw) {
     RouteSimSettings *rs = &app->route_settings;
     float total_km = pts[n - 1].km;
-    float dt_h = (rs->step_min > 0.5f ? rs->step_min : 10.0f) / 60.0f;
+    float dt_h = (rs->step_min > 0.5f ? rs->step_min : 60.0f) / 60.0f;
     int last_day = 0;
     int r = 0, frame = 0;
     while (r < nrows) {
@@ -619,7 +619,7 @@ bool RouteSimCore(AppState *app, bool use_profile, float const_kmh, RouteSimResu
         float stops[MAX_CONTROL_STOPS];
         int n_stops = ControlStopKms(stops, MAX_CONTROL_STOPS);
         int next_stop = 0;
-        float dt_h = (rs->step_min > 0.5f ? rs->step_min : 10.0f) / 60.0f;
+        float dt_h = (rs->step_min > 0.5f ? rs->step_min : 60.0f) / 60.0f;
         float km = 0, stop_left_h = 0;
         int y = WSC_PLAN_START[0], mo = WSC_PLAN_START[1], d = WSC_PLAN_START[2];
         bool cancelled = false;

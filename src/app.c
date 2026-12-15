@@ -3945,7 +3945,7 @@ bool SaveProject(AppState *app, const char *path) {
         fprintf(f, "\n");
         if (app->route_path[0]) fprintf(f, "ROUTEPATH %s\n", app->route_path);
         if (app->route_log_path[0]) fprintf(f, "ROUTELOG %d %s\n", rs->use_log ? 1 : 0, app->route_log_path);
-        fprintf(f, "ROUTEMODE %d %d\n", rs->use_log ? 1 : 0, rs->use_weather ? 1 : 0);
+        fprintf(f, "ROUTEMODE %d %d %.1f\n", rs->use_log ? 1 : 0, rs->use_weather ? 1 : 0, rs->step_min);
         fprintf(f, "DIODEOPT2 %d %.3f\n", app->diode_opt.max_diodes, app->diode_opt.min_gain_wh);
     }
     fprintf(f, "DIODEMODEL %d %.6f %.6f %.6f %.6f\n", app->sim_settings.diode_model, app->sim_settings.rev_rsh,
@@ -4102,8 +4102,9 @@ bool LoadProject(AppState *app, const char *path) {
         } else if (strncmp(line, "ROUTESIM ", 9) == 0) {
             RouteSimSettings *rs = &app->route_settings;
             int up = 0, st = 0, sk = 0, consumed = 0;
+            float old_step; // older files' 10-minute step: ignored, the hourly default (or ROUTEMODE) applies
             if (sscanf(line + 9, "%f %d %d %f %d %f %f%n", &rs->speed_kmh, &up, &st, &rs->tilt_max_deg, &sk,
-                       &rs->tz_hours, &rs->step_min, &consumed) >= 7) {
+                       &rs->tz_hours, &old_step, &consumed) >= 7) {
                 rs->use_profile = up != 0;
                 rs->static_charging = st != 0;
                 rs->skip_day1_morning = sk != 0;
@@ -4130,8 +4131,10 @@ bool LoadProject(AppState *app, const char *path) {
             sscanf(line + 10, "%d %f", &app->diode_opt.max_diodes, &app->diode_opt.min_gain_wh);
         } else if (strncmp(line, "ROUTEMODE ", 10) == 0) {
             int ul = 1, uw = 1;
-            if (sscanf(line + 10, "%d %d", &ul, &uw) >= 1) app->route_settings.use_log = ul != 0;
+            float step = app->route_settings.step_min;
+            if (sscanf(line + 10, "%d %d %f", &ul, &uw, &step) >= 1) app->route_settings.use_log = ul != 0;
             app->route_settings.use_weather = uw != 0;
+            if (step >= 1.0f && step <= 120.0f) app->route_settings.step_min = step;
         } else if (strncmp(line, "ROUTEPATH ", 10) == 0) {
             char rp[MAX_PATH_LENGTH] = {0};
             strncpy(rp, line + 10, sizeof(rp) - 1);
