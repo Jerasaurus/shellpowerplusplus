@@ -95,13 +95,13 @@ typedef struct {
 
 static void FloatField(AppState *app, int x, int y, const char *label, FloatFieldState *fs, float *value, float scale,
                        float minDisp, float maxDisp, const char *unit) {
-    GuiLabel((Rectangle) {x, y, 60, 20}, label);
+    GuiLabel((Rectangle) {x, y, 75, 20}, label);
     float disp = *value * scale;
-    if (!fs->edit && disp != fs->last) {
+    if (!fs->edit && (disp != fs->last || !fs->text[0])) { // first draw too, so 0 isn't left blank
         snprintf(fs->text, sizeof(fs->text), "%g", disp);
         fs->last = disp;
     }
-    if (GuiTextBox((Rectangle) {x + 65, y, 60, 20}, fs->text, sizeof(fs->text), fs->edit)) {
+    if (GuiTextBox((Rectangle) {x + 78, y, 60, 20}, fs->text, sizeof(fs->text), fs->edit)) {
         fs->edit = !fs->edit;
         if (!fs->edit) {
             float nv = (float) atof(fs->text);
@@ -114,7 +114,7 @@ static void FloatField(AppState *app, int x, int y, const char *label, FloatFiel
     }
     if (fs->edit)
         app->gui_text_editing = true;
-    GuiLabel((Rectangle) {x + 130, y, 30, 20}, unit);
+    GuiLabel((Rectangle) {x + 143, y, 110, 20}, unit);
 }
 
 static FloatFieldState g_cell_w, g_cell_h, g_cell_eff, g_cell_gap, g_cell_gap_v;
@@ -319,7 +319,11 @@ void DrawSidebar(AppState *app) {
             break;
     }
 
-    // Always show cell preset selector
+    // Cell preset selector: every tab except a simplified Sim tab
+    if (app->mode == MODE_SIMULATION && !app->sim_show_advanced) {
+        g_preset_dropdown_y = -1000; // off-screen: nothing to draw
+        goto sidebar_end;
+    }
     y += 10;
     GuiLine((Rectangle) {padding, y, w, 1}, NULL);
     y += 10;
@@ -440,6 +444,7 @@ void DrawSidebar(AppState *app) {
     GuiLabel((Rectangle) {padding, y, w, 60}, "Drag: Rotate\nScroll: Zoom\nMiddle: Pan");
     y += 70;
 
+sidebar_end:
     // End scissor mode
     EndScissorMode();
 
@@ -1081,115 +1086,294 @@ int DrawWiringPanel(AppState *app, int x, int y, int w) {
     return y;
 }
 
-int DrawSimulationPanel(AppState *app, int x, int y, int w) {
-    GuiLabel((Rectangle) {x, y, w, 20}, "SIMULATION SETTINGS");
-    y += 25;
-
-    // Location - text fields for precise input
-    GuiLabel((Rectangle) {x, y, 60, 20}, "Latitude:");
-    static char latText[16] = "37.4";
-    static bool latEditMode = false;
-    static float lastLat = 37.4f;
-
-    if (!latEditMode && app->sim_settings.latitude != lastLat) {
-        snprintf(latText, sizeof(latText), "%.2f", app->sim_settings.latitude);
-        lastLat = app->sim_settings.latitude;
-    }
-
-    if (GuiTextBox((Rectangle) {x + 65, y, w - 65, 20}, latText, 16, latEditMode)) {
-        latEditMode = !latEditMode;
-        if (!latEditMode) {
-            float newLat = atof(latText);
-            if (newLat >= -90 && newLat <= 90) {
-                app->sim_settings.latitude = newLat;
-                lastLat = newLat;
-            } else {
-                snprintf(latText, sizeof(latText), "%.2f", app->sim_settings.latitude);
+// Multi-line info text in a smaller font, word-wrapped to the panel width
+// (continuation lines indented); advances *y by the lines drawn
+static void InfoText(int x, int *y, int w, const char *text) {
+    int size = GuiGetStyle(DEFAULT, TEXT_SIZE);
+    GuiSetStyle(DEFAULT, TEXT_SIZE, 15);
+    Font font = GuiGetFont();
+    float spacing = (float)GuiGetStyle(DEFAULT, TEXT_SPACING);
+    const int lh = 17;
+    float maxw = (float)w - 6;
+    const char *p = text;
+    while (*p) {
+        const char *e = strchr(p, '\n');
+        int len = e ? (int)(e - p) : (int)strlen(p);
+        int pos = 0;
+        bool first = true;
+        do {
+            const char *indent = first ? "" : "  ";
+            int fit = len - pos;
+            char line[600];
+            for (;;) {
+                snprintf(line, sizeof(line), "%s%.*s", indent, fit, p + pos);
+                if (fit <= 1 || MeasureTextEx(font, line, 15, spacing).x <= maxw) break;
+                // back up to the previous space or comma
+                int k = fit - 1;
+                while (k > 1 && p[pos + k - 1] != ' ' && p[pos + k - 1] != ',') k--;
+                fit = k > 1 ? k : fit - 1;
             }
-        }
+            GuiLabel((Rectangle) {x, *y, w, lh}, line);
+            *y += lh;
+            pos += fit;
+            while (pos < len && p[pos] == ' ') pos++;
+            first = false;
+        } while (pos < len);
+        if (!e) break;
+        p = e + 1;
     }
-    if (latEditMode) app->gui_text_editing = true;
+    GuiSetStyle(DEFAULT, TEXT_SIZE, size);
+    *y += 4;
+}
+
+static void SectionHeader(int x, int *y, int w, const char *title) {
+    GuiLine((Rectangle) {x, *y, w, 1}, NULL);
+    *y += 8;
+    GuiLabel((Rectangle) {x, *y, w, 20}, title);
+    *y += 22;
+}
+
+// Single-instant check and one-day sim (advanced: the route tools above cover the race)
+static int DrawInstantAndDayTools(AppState *app, int x, int y, int w) {
+    SectionHeader(x, &y, w, "SINGLE INSTANT (ANY PLACE)");
+
+    static FloatFieldState g_lat, g_lon, g_heading;
+    FloatField(app, x, y, "Lat:", &g_lat, &app->sim_settings.latitude, 1.0f, -90.0f, 90.0f, "deg");
     y += 24;
-
-    GuiLabel((Rectangle) {x, y, 60, 20}, "Longitude:");
-    static char lonText[16] = "-122.2";
-    static bool lonEditMode = false;
-    static float lastLon = -122.2f;
-
-    if (!lonEditMode && app->sim_settings.longitude != lastLon) {
-        snprintf(lonText, sizeof(lonText), "%.2f", app->sim_settings.longitude);
-        lastLon = app->sim_settings.longitude;
-    }
-
-    if (GuiTextBox((Rectangle) {x + 65, y, w - 65, 20}, lonText, 16, lonEditMode)) {
-        lonEditMode = !lonEditMode;
-        if (!lonEditMode) {
-            float newLon = atof(lonText);
-            if (newLon >= -180 && newLon <= 180) {
-                app->sim_settings.longitude = newLon;
-                lastLon = newLon;
-            } else {
-                snprintf(lonText, sizeof(lonText), "%.2f", app->sim_settings.longitude);
-            }
-        }
-    }
-    if (lonEditMode) app->gui_text_editing = true;
-    y += 27;
-
+    FloatField(app, x, y, "Lon:", &g_lon, &app->sim_settings.longitude, 1.0f, -180.0f, 180.0f, "deg");
+    y += 24;
     // Car compass heading (rotates the sun around the car; 0 N, 90 E, 180 S)
-    static FloatFieldState g_heading;
     FloatField(app, x, y, "Heading:", &g_heading, &app->sim_settings.heading, 1.0f, 0.0f, 360.0f, "deg");
-    y += 27;
-
-    // Date
+    y += 24;
     GuiLabel((Rectangle) {x, y, 60, 20}, "Month:");
     GuiSpinner((Rectangle) {x + 65, y, w - 65, 20}, NULL, &app->sim_settings.month, 1, 12, false);
     y += 24;
-
     GuiLabel((Rectangle) {x, y, 60, 20}, "Day:");
     GuiSpinner((Rectangle) {x + 65, y, w - 65, 20}, NULL, &app->sim_settings.day, 1, 31, false);
-    y += 27;
-
-    // Irradiance
-    GuiLabel((Rectangle) {x, y, 70, 20}, "Irradiance:");
-    static char irrText[16] = "1000";
-    static bool irrEditMode = false;
-    static float lastIrr = 1000.0f;
-
-    if (!irrEditMode && app->sim_settings.irradiance != lastIrr) {
-        snprintf(irrText, sizeof(irrText), "%.0f", app->sim_settings.irradiance);
-        lastIrr = app->sim_settings.irradiance;
-    }
-
-    if (GuiTextBox((Rectangle) {x + 75, y, 60, 20}, irrText, 16, irrEditMode)) {
-        irrEditMode = !irrEditMode;
-        if (!irrEditMode) {
-            float newIrr = atof(irrText);
-            if (newIrr >= 0) {
-                app->sim_settings.irradiance = newIrr;
-                lastIrr = newIrr;
-            } else {
-                snprintf(irrText, sizeof(irrText), "%.0f", app->sim_settings.irradiance);
-            }
-        }
-    }
-    if (irrEditMode) app->gui_text_editing = true;
-    GuiLabel((Rectangle) {x + 140, y, 50, 20}, "W/m2");
-    y += 30;
-
-    // Ambient temperature (cell temp via NOCT; hot cells lose ~0.3%/K)
-    static FloatFieldState g_ambient;
+    y += 24;
+    static FloatFieldState g_irr, g_ambient;
+    FloatField(app, x, y, "Irrad.:", &g_irr, &app->sim_settings.irradiance, 1.0f, 0.0f, 2000.0f, "W/m2");
+    y += 24;
     FloatField(app, x, y, "Ambient:", &g_ambient, &app->sim_settings.ambient_temp, 1.0f, -20.0f, 60.0f, "C");
     y += 24;
 
-    // Wiring resistance per string: jumpers between non-adjacent cells + leads (0 = off)
-    static FloatFieldState g_wire_r, g_wire_lead;
-    FloatField(app, x, y, "Wire R:", &g_wire_r, &app->sim_settings.wire_mohm_per_m, 1.0f, 0.0f, 1000.0f, "mOhm/m");
-    y += 24;
-    FloatField(app, x, y, "Leads:", &g_wire_lead, &app->sim_settings.wire_lead_m, 1.0f, 0.0f, 100.0f, "m/str");
-    y += 24;
+    GuiLabel((Rectangle) {x, y, 50, 20}, "Hour:");
+    static float lastHour = 12.0f;
+    GuiSlider((Rectangle) {x + 55, y, w - 90, 20}, "0", NULL, &app->sim_settings.hour, 0, 24);
+    char hourText[8];
+    snprintf(hourText, sizeof(hourText), "%.1f", app->sim_settings.hour);
+    GuiLabel((Rectangle) {x + w - 30, y, 30, 20}, hourText);
+    if (app->sim_settings.hour != lastHour && app->cell_count > 0) {
+        RunStaticSimulation(app);
+        lastHour = app->sim_settings.hour;
+    }
+    y += 25;
+    if (GuiButton((Rectangle) {x, y, w, 25}, "#04#Run Instant Simulation")) {
+        app->time_sim_run = false;
+        RunStaticSimulation(app);
+    }
+    y += 30;
 
-    // Bypass diode model (all diodes) - click to cycle
+    if (app->sim_run && !app->time_sim_run) {
+        char b[512];
+        int total_bypassed = 0;
+        for (int s = 0; s < app->string_count; s++)
+            total_bypassed += app->strings[s].bypassed_count;
+        int l = snprintf(b, sizeof(b), "Power %.1f W, shaded %.1f%%\nSun alt %.1f, az %.1f deg\nBypassed cells: %d\n",
+                         app->sim_results.total_power, app->sim_results.shaded_percentage, app->sim_results.sun_altitude,
+                         app->sim_results.sun_azimuth, total_bypassed);
+        if (app->sim_settings.mppt_type != MPPT_NONE)
+            l += snprintf(b + l, sizeof(b) - l, "Into battery: %.1f W\n", app->sim_results.net_power);
+        l += snprintf(b + l, sizeof(b) - l, "Diodes %.2f W fwd + %.2f W leak\n", app->sim_results.diode_cond_w,
+                      app->sim_results.diode_leak_w);
+        if (app->sim_results.hotspot_cell_id >= 0)
+            l += snprintf(b + l, sizeof(b) - l, "Hotspot %.1f W in cell %d\n", app->sim_results.hotspot_w,
+                          app->sim_results.hotspot_cell_id);
+        if (app->sim_settings.wire_mohm_per_m > 0)
+            l += snprintf(b + l, sizeof(b) - l, "Wiring loss %.2f W\n", app->sim_results.wire_loss_w);
+        if (app->sim_results.diode_vr_violations > 0)
+            l += snprintf(b + l, sizeof(b) - l, "WARN: %d segment(s) exceed diode Vr\n",
+                          app->sim_results.diode_vr_violations);
+        if (app->sim_results.diode_segments_ignored > 0)
+            l += snprintf(b + l, sizeof(b) - l, "WARN: %d overlapping diode(s) ignored\n",
+                          app->sim_results.diode_segments_ignored);
+        for (int s = 0; s < app->string_count && s < 8 && l < (int)sizeof(b); s++) {
+            CellString *str = &app->strings[s];
+            l += snprintf(b + l, sizeof(b) - l, " S%d: %.0f V, %.1f W\n", str->id, str->string_voltage,
+                          app->sim_settings.mppt_type != MPPT_NONE ? str->net_power : str->total_power);
+        }
+        InfoText(x, &y, w, b);
+    }
+    if (app->sim_run) {
+        GuiLabel((Rectangle) {x, y, w, 20}, "Cell Color Mode:");
+        y += 20;
+        g_vismode_dropdown_y = y; // drawn last in DrawGUI
+        y += 28;
+    }
+
+    SectionHeader(x, &y, w, "ONE DAY, ALL HEADINGS");
+    GuiLabel((Rectangle) {x, y, w, 20}, "Time samples:");
+    static int timeSamples = 48;
+    GuiSpinner((Rectangle) {x + 110, y, 80, 20}, NULL, &timeSamples, 12, 96, false);
+    y += 24;
+    GuiLabel((Rectangle) {x, y, w, 20}, "Heading samples:");
+    static int headingSamples = 12;
+    GuiSpinner((Rectangle) {x + 110, y, 80, 20}, NULL, &headingSamples, 4, 36, false);
+    y += 26;
+    if (GuiButton((Rectangle) {x, y, w, 25}, "#131#Run Daily Simulation")) RunTimeSimulationAnimated(app);
+    y += 30;
+    if (app->time_sim_run) {
+        char b[256];
+        snprintf(b, sizeof(b), "Day: %.0f Wh, avg %.0f W, peak %.0f W\nAvg shaded %.1f%%\nDiodes %.1f Wh fwd + %.2f Wh leak",
+                 app->time_sim_results.total_energy_wh, app->time_sim_results.average_power_w,
+                 app->time_sim_results.peak_power_w, app->time_sim_results.average_shaded_pct,
+                 app->time_sim_results.diode_cond_wh, app->time_sim_results.diode_leak_wh);
+        InfoText(x, &y, w, b);
+    }
+    return y;
+}
+
+int DrawSimulationPanel(AppState *app, int x, int y, int w) {
+    RouteSimSettings *rs = &app->route_settings;
+
+    // ---- What will be simulated ----
+    GuiLabel((Rectangle) {x, y, w, 20}, "ROUTE: DARWIN - ADELAIDE");
+    y += 22;
+    {
+        char b[512];
+        int diodes = app->bypass_diode_count;
+        int wired = 0;
+        for (int s = 0; s < app->string_count; s++)
+            wired += app->strings[s].cell_count;
+        int l = snprintf(b, sizeof(b), "Route: %s\n",
+                         app->route_path[0] ? GetFileName(app->route_path) : "built-in GPX track, 3024 km");
+        if (rs->use_log) l += snprintf(b + l, sizeof(b) - l, "Plan: %s\n", RoutePlanDescription(app));
+        else l += snprintf(b + l, sizeof(b) - l, "Speed: constant %.0f km/h\n", rs->speed_kmh);
+        l += snprintf(b + l, sizeof(b) - l, "Weather: %s\n",
+                      rs->use_weather ? "NASA clear sky, 2005-24 mean" : "simple clear-sky model");
+        snprintf(b + l, sizeof(b) - l, "Array: %d cells, %d strings (%d wired)\nDiodes: %d x %s", app->cell_count,
+                 app->string_count, wired, diodes, DIODE_MODELS[app->sim_settings.diode_model].short_name);
+        InfoText(x, &y, w, b);
+    }
+
+    // ---- The two actions ----
+    if (GuiButton((Rectangle) {x, y, w, 34}, "#131#Route power")) RunRouteSimulation(app);
+    y += 38;
+    if (GuiButton((Rectangle) {x, y, w, 34}, "#79#Optimise bypass diodes")) RunDiodeOptimizer(app);
+    y += 38;
+    GuiLabel((Rectangle) {x, y, 90, 20}, "Max diodes:");
+    static bool maxdEdit = false;
+    if (GuiSpinner((Rectangle) {x + 95, y, w - 95, 20}, NULL, &app->diode_opt.max_diodes, 0, MAX_BYPASS_DIODES,
+                   maxdEdit))
+        maxdEdit = !maxdEdit;
+    if (maxdEdit) app->gui_text_editing = true;
+    y += 24;
+    InfoText(x, &y, w, "Optimiser replaces all diodes on the\nwired strings. Keep a layout with\nImport tab > Save Project.");
+
+    // ---- Results ----
+    RouteSimResults *rr = &app->route_results;
+    if (rr->valid) {
+        SectionHeader(x, &y, w, "ROUTE RESULT");
+        char b[640];
+        int l = snprintf(b, sizeof(b), "Into battery: %.0f Wh in %d days\n", rr->total_wh, rr->days);
+        l += snprintf(b + l, sizeof(b) - l, " driving %.0f, stops %.0f\n charging %.0f Wh\n", rr->drive_wh, rr->stop_wh,
+                      rr->static_wh);
+        l += snprintf(b + l, sizeof(b) - l, "Per day (Wh):");
+        for (int d = 0; d < rr->days && d < ROUTE_MAX_DAYS && l < (int)sizeof(b); d++)
+            l += snprintf(b + l, sizeof(b) - l, " %.0f", rr->day_wh[d]);
+        l += snprintf(b + l, sizeof(b) - l, "\n");
+        if (!rr->used_plan && l < (int)sizeof(b))
+            l += snprintf(b + l, sizeof(b) - l, "%s day %d %02d:%02d, %.0f km\n", rr->finished ? "Finish" : "Stopped",
+                          rr->days, (int)rr->finish_hour, (int)((rr->finish_hour - (int)rr->finish_hour) * 60), rr->km);
+        if (l < (int)sizeof(b))
+            l += snprintf(b + l, sizeof(b) - l, "Peak %.0f W, hotspot %.1f W\nDiode loss %.1f Wh fwd + %.2f leak\n",
+                          rr->peak_w, rr->max_hotspot_w, rr->diode_cond_wh, rr->diode_leak_wh);
+        if (rr->has_ref && l < (int)sizeof(b))
+            snprintf(b + l, sizeof(b) - l, "Plan's own solar estimate: %.0f Wh\n", rr->ref_total_wh);
+        InfoText(x, &y, w, b);
+    }
+    if (app->diode_opt_report[0]) {
+        SectionHeader(x, &y, w, "DIODE OPTIMISER");
+        InfoText(x, &y, w, app->diode_opt_report);
+    }
+
+    // ---- Advanced ----
+    GuiLine((Rectangle) {x, y, w, 1}, NULL);
+    y += 8;
+    GuiCheckBox((Rectangle) {x, y, 20, 20}, "Show advanced settings", &app->sim_show_advanced);
+    y += 28;
+    if (!app->sim_show_advanced) return y;
+
+    SectionHeader(x, &y, w, "RACE SCENARIO");
+    int mode = rs->use_log ? 0 : 1;
+    GuiToggleGroup((Rectangle) {x, y, (w - 2) / 2, 22}, "Race plan;Constant speed", &mode);
+    rs->use_log = mode == 0;
+    y += 26;
+    float bw2 = (w - 4) / 2.0f;
+    if (rs->use_log) {
+        if (GuiButton((Rectangle) {x, y, bw2, 22}, "Load plan CSV")) {
+            char path[MAX_PATH_LENGTH] = {0};
+            if (OpenFileDialog(path, MAX_PATH_LENGTH, NULL)) {
+                if (LoadRouteLogCSV(app, path)) SetStatus(app, "Race plan loaded: %d rows", app->route_log_count);
+                else SetStatus(app, "Could not read plan (simtool speed_vs_time.csv or hourly race log)");
+            }
+        }
+        if (GuiButton((Rectangle) {x + bw2 + 4, y, bw2, 22}, "Built-in plan")) {
+            LoadRouteLogCSV(app, NULL);
+            SetStatus(app, "Using the built-in race plan");
+        }
+        y += 26;
+    } else {
+        static FloatFieldState g_rspeed;
+        FloatField(app, x, y, "Speed:", &g_rspeed, &rs->speed_kmh, 1.0f, 10.0f, 150.0f, "km/h");
+        y += 24;
+        if (GuiButton((Rectangle) {x, y, w, 22}, "Compare 70/80/90 km/h + plan")) RunRouteSpeedSweep(app);
+        y += 26;
+        if (app->route_report[0]) InfoText(x, &y, w, app->route_report);
+    }
+    if (GuiButton((Rectangle) {x, y, bw2, 22}, "Load route CSV")) {
+        char path[MAX_PATH_LENGTH] = {0};
+        if (OpenFileDialog(path, MAX_PATH_LENGTH, NULL)) {
+            if (LoadRouteCSV(app, path)) SetStatus(app, "Route loaded: %d points", app->route_point_count);
+            else SetStatus(app, "Could not read route CSV (lat,lon per line)");
+        }
+    }
+    if (GuiButton((Rectangle) {x + bw2 + 4, y, bw2, 22}, "Built-in route")) LoadRouteCSV(app, NULL);
+    y += 26;
+    GuiCheckBox((Rectangle) {x, y, 20, 20}, "NASA clear-sky weather", &rs->use_weather);
+    y += 24;
+    if (!rs->use_weather) {
+        static FloatFieldState g_irr2, g_amb2;
+        FloatField(app, x, y, "Irrad.:", &g_irr2, &app->sim_settings.irradiance, 1.0f, 0.0f, 2000.0f, "W/m2");
+        y += 24;
+        FloatField(app, x, y, "Ambient:", &g_amb2, &app->sim_settings.ambient_temp, 1.0f, -20.0f, 60.0f, "C");
+        y += 24;
+    }
+    GuiCheckBox((Rectangle) {x, y, 20, 20}, "Charging windows (parked)", &rs->static_charging);
+    y += 24;
+    static FloatFieldState g_rtilt, g_rstep;
+    FloatField(app, x, y, "Tilt max:", &g_rtilt, &rs->tilt_max_deg, 1.0f, 0.0f, 90.0f, "deg");
+    y += 24;
+    FloatField(app, x, y, "Step:", &g_rstep, &rs->step_min, 1.0f, 1.0f, 60.0f, "min");
+    y += 26;
+
+    SectionHeader(x, &y, w, "ELECTRICAL");
+    GuiLabel((Rectangle) {x, y, 50, 20}, "MPPT:");
+    GuiToggleGroup((Rectangle) {x + 55, y, (w - 55 - 4) / 3, 20}, "None;Photon;TPEE", &app->sim_settings.mppt_type);
+    y += 24;
+    if (app->sim_settings.mppt_type != MPPT_NONE) {
+        static FloatFieldState g_vbatt, g_vinmin;
+        FloatField(app, x, y, "Battery:", &g_vbatt, &app->sim_settings.battery_voltage, 1.0f, 12.0f, 1000.0f, "V");
+        y += 24;
+        FloatField(app, x, y, "Vin min:", &g_vinmin, &app->sim_settings.mppt_vin_min, 1.0f, 0.0f, 500.0f, "V");
+        y += 24;
+        if (app->sim_settings.mppt_type == MPPT_TPEE) {
+            float vb = app->sim_settings.battery_voltage;
+            InfoText(x, &y, w,
+                     (vb < 30.0f || vb > 175.0f) ? "SEC-B175-10A: battery must be 30-175 V"
+                                                 : "SEC-B175-10A: Vin 6 V-0.97 Vbatt, 10 A max");
+        }
+    }
     static char diodeNames[256] = {0};
     if (!diodeNames[0]) {
         for (int i = 0; i < DIODE_MODEL_COUNT; i++) {
@@ -1200,7 +1384,14 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
     GuiLabel((Rectangle) {x, y, 55, 20}, "Diode:");
     GuiComboBox((Rectangle) {x + 55, y, w - 55, 20}, diodeNames, &app->sim_settings.diode_model);
     y += 24;
-
+    static FloatFieldState g_mingain;
+    FloatField(app, x, y, "Min gain:", &g_mingain, &app->diode_opt.min_gain_wh, 1.0f, 0.0f, 1000.0f, "Wh per diode");
+    y += 24;
+    static FloatFieldState g_wire_r, g_wire_lead;
+    FloatField(app, x, y, "Wire R:", &g_wire_r, &app->sim_settings.wire_mohm_per_m, 1.0f, 0.0f, 1000.0f, "mOhm/m");
+    y += 24;
+    FloatField(app, x, y, "Leads:", &g_wire_lead, &app->sim_settings.wire_lead_m, 1.0f, 0.0f, 100.0f, "m/str");
+    y += 24;
     // Cell reverse-bias branch (Bishop model) - placeholders until reverse I-V is measured
     static FloatFieldState g_rsh, g_vbr, g_reva, g_revm;
     FloatField(app, x, y, "Rev Rsh:", &g_rsh, &app->sim_settings.rev_rsh, 1.0f, 0.1f, 100000.0f, "ohm");
@@ -1210,393 +1401,9 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
     FloatField(app, x, y, "Rev a:", &g_reva, &app->sim_settings.rev_a, 1.0f, 0.0f, 10.0f, "");
     y += 24;
     FloatField(app, x, y, "Rev m:", &g_revm, &app->sim_settings.rev_m, 1.0f, 0.5f, 10.0f, "");
-    y += 24;
+    y += 26;
 
-    // MPPT converter model (per-string boost efficiency; see MPPT_NOTES.md)
-    GuiLabel((Rectangle) {x, y, 50, 20}, "MPPT:");
-    GuiToggleGroup((Rectangle) {x + 55, y, (w - 55 - 4) / 3, 20}, "None;Photon;TPEE", &app->sim_settings.mppt_type);
-    y += 24;
-
-    if (app->sim_settings.mppt_type != MPPT_NONE) {
-        static FloatFieldState g_vbatt;
-        FloatField(app, x, y, "Battery:", &g_vbatt, &app->sim_settings.battery_voltage, 1.0f, 12.0f, 1000.0f, "V");
-        y += 24;
-        // Converter tracking window floor - the physical limit that punishes
-        // too-many-strings (low string voltage) in the sweep. 0 disables.
-        static FloatFieldState g_vinmin;
-        FloatField(app, x, y, "Vin min:", &g_vinmin, &app->sim_settings.mppt_vin_min, 1.0f, 0.0f, 500.0f, "V");
-        y += 24;
-        if (app->sim_settings.mppt_type == MPPT_TPEE) {
-            float vb = app->sim_settings.battery_voltage;
-            GuiLabel((Rectangle) {x, y, w, 20},
-                     (vb < 30.0f || vb > 175.0f) ? "SEC-B175-10A: battery must be 30-175 V"
-                                                 : "SEC-B175-10A: Vin 6V-0.97*Vbatt, 10A max");
-            y += 20;
-        }
-    }
-
-    // =========================================================================
-    // STATIC (INSTANT) SIMULATION SECTION
-    // =========================================================================
-    GuiLine((Rectangle) {x, y, w, 1}, NULL);
-    y += 10;
-
-    GuiLabel((Rectangle) {x, y, w, 20}, "INSTANT SIMULATION");
-    y += 22;
-
-    // Time slider for instant simulation
-    GuiLabel((Rectangle) {x, y, 50, 20}, "Hour:");
-    static float lastHour = 12.0f;
-    GuiSlider((Rectangle) {x + 55, y, w - 90, 20}, "0", NULL, &app->sim_settings.hour, 0, 24);
-    char hourText[8];
-    snprintf(hourText, sizeof(hourText), "%.1f", app->sim_settings.hour);
-    GuiLabel((Rectangle) {x + w - 30, y, 30, 20}, hourText);
-
-    // Auto-run simulation when time changes
-    if (app->sim_settings.hour != lastHour && app->cell_count > 0) {
-        RunStaticSimulation(app);
-        lastHour = app->sim_settings.hour;
-    }
-    y += 25;
-
-    // Run static simulation button
-    if (GuiButton((Rectangle) {x, y, w, 25}, "#04#Run Instant Simulation")) {
-        app->time_sim_run = false;
-        RunStaticSimulation(app);
-    }
-    y += 30;
-
-    // Static simulation results
-    if (app->sim_run && !app->time_sim_run) {
-        char results[256];
-        if (app->string_count > 0) {
-            int total_bypassed = 0;
-            for (int s = 0; s < app->string_count; s++) {
-                total_bypassed += app->strings[s].bypassed_count;
-            }
-            snprintf(results, sizeof(results),
-                     "Power: %.1f W | Shaded: %.1f%%\n"
-                     "Bypassed cells: %d\n"
-                     "Sun: Alt %.1f° Az %.1f°",
-                     app->sim_results.total_power, app->sim_results.shaded_percentage,
-                     total_bypassed,
-                     app->sim_results.sun_altitude, app->sim_results.sun_azimuth);
-            GuiLabel((Rectangle) {x, y, w, 55}, results);
-            y += 60;
-
-            snprintf(results, sizeof(results), "Diodes: %.2f W fwd + %.2f W leak", app->sim_results.diode_cond_w,
-                     app->sim_results.diode_leak_w);
-            GuiLabel((Rectangle) {x, y, w, 20}, results);
-            y += 20;
-            if (app->sim_results.hotspot_cell_id >= 0) {
-                snprintf(results, sizeof(results), "Hotspot: %.1f W in cell %d", app->sim_results.hotspot_w,
-                         app->sim_results.hotspot_cell_id);
-                GuiLabel((Rectangle) {x, y, w, 20}, results);
-                y += 20;
-            }
-            if (app->sim_results.diode_vr_violations > 0) {
-                snprintf(results, sizeof(results), "WARN: %d segment(s) exceed diode Vr", app->sim_results.diode_vr_violations);
-                GuiLabel((Rectangle) {x, y, w, 20}, results);
-                y += 20;
-            }
-            if (app->sim_results.diode_segments_ignored > 0) {
-                snprintf(results, sizeof(results), "WARN: %d overlapping diode(s) ignored",
-                         app->sim_results.diode_segments_ignored);
-                GuiLabel((Rectangle) {x, y, w, 20}, results);
-                y += 20;
-            }
-
-            if (app->sim_settings.wire_mohm_per_m > 0) {
-                snprintf(results, sizeof(results), "Wiring loss: %.2f W (included)", app->sim_results.wire_loss_w);
-                GuiLabel((Rectangle) {x, y, w, 20}, results);
-                y += 20;
-                for (int s = 0; s < app->string_count && s < 6; s++) {
-                    CellString *str = &app->strings[s];
-                    snprintf(results, sizeof(results), " S%d: jumpers %.2fm R %.0fmOhm -> %.2fW", str->id,
-                             str->wire_jumper_m, str->wire_res_ohm * 1000.0f, str->wire_loss_w);
-                    GuiLabel((Rectangle) {x, y, w, 18}, results);
-                    y += 18;
-                }
-                y += 6;
-            }
-
-            if (app->sim_settings.mppt_type != MPPT_NONE) {
-                snprintf(results, sizeof(results), "Into battery: %.1f W", app->sim_results.net_power);
-                GuiLabel((Rectangle) {x, y, w, 20}, results);
-                y += 20;
-                // Per-string boost/efficiency breakdown (first few strings)
-                for (int s = 0; s < app->string_count && s < 6; s++) {
-                    CellString *str = &app->strings[s];
-                    snprintf(results, sizeof(results), " S%d: %.0fV boost %.2f eff %.1f%% -> %.1fW", str->id,
-                             str->string_voltage, str->boost_ratio, str->mppt_eff * 100.0f, str->net_power);
-                    GuiLabel((Rectangle) {x, y, w, 18}, results);
-                    y += 18;
-                }
-                y += 6;
-            }
-        } else {
-            snprintf(results, sizeof(results),
-                     "Power: %.1f W | Shaded: %.1f%%\n"
-                     "Sun: Alt %.1f° Az %.1f°",
-                     app->sim_results.total_power, app->sim_results.shaded_percentage,
-                     app->sim_results.sun_altitude, app->sim_results.sun_azimuth);
-            GuiLabel((Rectangle) {x, y, w, 40}, results);
-            y += 45;
-        }
-    } else if (!app->sim_run) {
-        GuiLabel((Rectangle) {x, y, w, 20}, "Drag slider or click Run");
-        y += 25;
-    }
-
-    // Visualization mode dropdown - reserve space, drawn in DrawGUI
-    if (app->sim_run) {
-        GuiLabel((Rectangle) {x, y, w, 20}, "Cell Color Mode:");
-        y += 20;
-
-        g_vismode_dropdown_y = y;
-        y += 28;
-    }
-
-    // =========================================================================
-    // TIME-VARYING SIMULATION SECTION
-    // =========================================================================
-    GuiLine((Rectangle) {x, y, w, 1}, NULL);
-    y += 10;
-
-    GuiLabel((Rectangle) {x, y, w, 20}, "DAILY ENERGY SIMULATION");
-    y += 22;
-
-    GuiLabel((Rectangle) {x, y, w, 35}, "Simulates full day (6AM-6PM)\nacross all vehicle headings");
-    y += 38;
-
-    // Time simulation parameters
-    GuiLabel((Rectangle) {x, y, w, 20}, "Time samples:");
-    static int timeSamples = 48;
-    GuiSpinner((Rectangle) {x + 100, y, 80, 20}, NULL, &timeSamples, 12, 96, false);
-    y += 24;
-
-    GuiLabel((Rectangle) {x, y, w, 20}, "Heading samples:");
-    static int headingSamples = 12;
-    GuiSpinner((Rectangle) {x + 100, y, 80, 20}, NULL, &headingSamples, 4, 36, false);
-    y += 28;
-
-    // Run time simulation button
-    if (GuiButton((Rectangle) {x, y, w, 30}, "#131#Run Daily Simulation")) {
-        RunTimeSimulationAnimated(app);
-    }
-    y += 35;
-
-    // Time simulation results
-    if (app->time_sim_run) {
-        GuiLine((Rectangle) {x, y, w, 1}, NULL);
-        y += 8;
-
-        GuiLabel((Rectangle) {x, y, w, 20}, "DAILY RESULTS");
-        y += 22;
-
-        char timeResults[256];
-        snprintf(timeResults, sizeof(timeResults),
-                 "Daily Energy: %.1f Wh\n"
-                 "Avg Power: %.1f W\n"
-                 "Avg Shaded: %.1f%%\n"
-                 "Peak Power: %.1f W",
-                 app->time_sim_results.total_energy_wh, app->time_sim_results.average_power_w,
-                 app->time_sim_results.average_shaded_pct, app->time_sim_results.peak_power_w);
-
-        GuiLabel((Rectangle) {x, y, w, 70}, timeResults);
-        y += 75;
-
-        snprintf(timeResults, sizeof(timeResults), "Diode loss: %.1f Wh fwd + %.2f Wh leak\nWorst hotspot: %.1f W",
-                 app->time_sim_results.diode_cond_wh, app->time_sim_results.diode_leak_wh,
-                 app->time_sim_results.max_hotspot_w);
-        GuiLabel((Rectangle) {x, y, w, 36}, timeResults);
-        y += 40;
-
-        // Per-string energy breakdown
-        if (app->string_count > 0) {
-            GuiLabel((Rectangle) {x, y, w, 20}, "String Energy (Wh):");
-            y += 20;
-
-            for (int s = 0; s < app->string_count && s < 4; s++) {
-                char strEnergy[48];
-                snprintf(strEnergy, sizeof(strEnergy), "#%d: %.1f Wh (%.1f W avg)", app->strings[s].id,
-                         app->strings[s].total_energy_wh,
-                         app->strings[s].total_energy_wh / 12.0f); // 12 hours
-                GuiLabel((Rectangle) {x + 5, y, w - 5, 18}, strEnergy);
-                y += 18;
-            }
-            y += 5;
-        }
-
-        // Efficiency metrics
-        // Efficiency metrics
-        GuiLine((Rectangle) {x, y, w, 1}, NULL);
-        y += 8;
-
-        CellPreset *preset = &app->cell;
-        float total_area = app->cell_count * preset->width * preset->height;
-
-        // Ideal tracking with sinusoidal irradiance profile (integral of sin over half-period = 2/pi)
-        float avg_irradiance_factor = 2.0f / PI;
-        float theoretical_max =
-                total_area * app->sim_settings.irradiance * preset->efficiency * 12.0f * avg_irradiance_factor;
-
-        float capture_efficiency =
-                (theoretical_max > 0) ? (app->time_sim_results.total_energy_wh / theoretical_max) * 100.0f : 0.0f;
-
-        char effText[128];
-        snprintf(effText, sizeof(effText),
-                 "Array area: %.3f m2\n"
-                 "Capture eff: %.1f%%\n"
-                 "(vs ideal tracking)",
-                 total_area, capture_efficiency);
-        GuiLabel((Rectangle) {x, y, w, 50}, effText);
-        y += 55;
-    }
-
-    // =========================================================================
-    // GENERAL RESULTS (shown if any simulation has run)
-    // =========================================================================
-    if (app->sim_run || app->time_sim_run) {
-        GuiLine((Rectangle) {x, y, w, 1}, NULL);
-        y += 8;
-
-        // Per-string power breakdown (current/static values)
-        if (app->string_count > 0 && !app->time_sim_run) {
-            GuiLabel((Rectangle) {x, y, w, 20}, "String Power:");
-            y += 20;
-
-            for (int s = 0; s < app->string_count && s < 5; s++) {
-                char strPower[32];
-                snprintf(strPower, sizeof(strPower), "#%d: %.1fW (%d cells)", app->strings[s].id,
-                         app->strings[s].total_power, app->strings[s].cell_count);
-                GuiLabel((Rectangle) {x + 5, y, w - 5, 18}, strPower);
-                y += 18;
-            }
-        }
-    }
-
-    // =========================================================================
-    // ROUTE SIMULATION: Darwin -> Adelaide with road headings
-    // =========================================================================
-    GuiLine((Rectangle) {x, y, w, 1}, NULL);
-    y += 8;
-    GuiLabel((Rectangle) {x, y, w, 20}, "ROUTE (DARWIN-ADELAIDE)");
-    y += 22;
-    {
-        RouteSimSettings *rs = &app->route_settings;
-        GuiLabel((Rectangle) {x, y, w, 18}, app->route_path[0] ? "Route: custom CSV" : "Route: built-in (town waypoints)");
-        y += 20;
-        float bw2 = (w - 4) / 2.0f;
-        if (GuiButton((Rectangle) {x, y, bw2, 22}, "Load route CSV")) {
-            char path[MAX_PATH_LENGTH] = {0};
-            if (OpenFileDialog(path, MAX_PATH_LENGTH, NULL)) {
-                if (LoadRouteCSV(app, path)) SetStatus(app, "Route loaded: %d points", app->route_point_count);
-                else SetStatus(app, "Could not read route CSV (lat,lon per line)");
-            }
-        }
-        if (GuiButton((Rectangle) {x + bw2 + 4, y, bw2, 22}, "Built-in route")) LoadRouteCSV(app, NULL);
-        y += 26;
-
-        // Race log (team strategy output): position per hour for every race day
-        if (GuiButton((Rectangle) {x, y, w, 22}, "Load race log CSV (race_day,local_hour,...)")) {
-            char path[MAX_PATH_LENGTH] = {0};
-            if (OpenFileDialog(path, MAX_PATH_LENGTH, NULL)) {
-                if (LoadRouteLogCSV(app, path)) SetStatus(app, "Race log loaded: %d hourly rows", app->route_log_count);
-                else SetStatus(app, "Could not read race log (needs race_day, local_hour, start_km, end_km)");
-            }
-        }
-        y += 26;
-        if (app->route_log_count > 0) {
-            GuiCheckBox((Rectangle) {x, y, 20, 20}, TextFormat("Follow race log (%d rows)", app->route_log_count),
-                        &rs->use_log);
-            y += 24;
-        }
-
-        static FloatFieldState g_rspeed, g_rtilt, g_rstep;
-        FloatField(app, x, y, "Speed:", &g_rspeed, &rs->speed_kmh, 1.0f, 10.0f, 150.0f, "km/h");
-        y += 24;
-        GuiCheckBox((Rectangle) {x, y, 20, 20}, "Use hourly speed profile", &rs->use_profile);
-        y += 24;
-        if (GuiButton((Rectangle) {x, y, w, 22}, "Load speed profile CSV (hour,km/h)")) {
-            char path[MAX_PATH_LENGTH] = {0};
-            if (OpenFileDialog(path, MAX_PATH_LENGTH, NULL)) {
-                if (LoadSpeedProfileCSV(app, path)) SetStatus(app, "Speed profile loaded");
-                else SetStatus(app, "Could not read speed profile (hour,km/h for 8..16)");
-            }
-        }
-        y += 26;
-        GuiCheckBox((Rectangle) {x, y, 20, 20}, "Static charging (pre-8:00, post-17:00)", &rs->static_charging);
-        y += 24;
-        FloatField(app, x, y, "Tilt max:", &g_rtilt, &rs->tilt_max_deg, 1.0f, 0.0f, 90.0f, "deg");
-        y += 24;
-        FloatField(app, x, y, "Step:", &g_rstep, &rs->step_min, 1.0f, 1.0f, 60.0f, "min");
-        y += 26;
-
-        if (GuiButton((Rectangle) {x, y, w, 28}, "#131#Run Route Simulation")) RunRouteSimulation(app);
-        y += 32;
-        if (GuiButton((Rectangle) {x, y, w, 28}, "#191#Speed Sweep (70/80/90 + profile)")) RunRouteSpeedSweep(app);
-        y += 32;
-
-        RouteSimResults *rr = &app->route_results;
-        if (rr->valid) {
-            char buf[256];
-            snprintf(buf, sizeof(buf),
-                     "Race: %.0f Wh (%.0f drive, %.0f static, %.0f stops)\n%s day %d %02d:%02d, %.0f km\n"
-                     "Diodes: %.1f Wh fwd + %.2f Wh leak; hotspot %.1f W",
-                     rr->total_wh, rr->drive_wh, rr->static_wh, rr->stop_wh, rr->finished ? "Adelaide" : "Stopped",
-                     rr->days, (int)rr->finish_hour, (int)((rr->finish_hour - (int)rr->finish_hour) * 60), rr->km,
-                     rr->diode_cond_wh, rr->diode_leak_wh, rr->max_hotspot_w);
-            GuiLabel((Rectangle) {x, y, w, 54}, buf);
-            y += 58;
-            if (rr->has_ref) {
-                char rb[256];
-                int l = snprintf(rb, sizeof(rb), "Log's own solar estimate: %.0f Wh\nPer day (sim/log):", rr->ref_total_wh);
-                for (int d = 0; d < rr->days && d < ROUTE_MAX_DAYS && l < (int)sizeof(rb); d++)
-                    l += snprintf(rb + l, sizeof(rb) - l, " %.0f/%.0f", rr->day_wh[d], rr->ref_day_wh[d]);
-                GuiLabel((Rectangle) {x, y, w, 36}, rb);
-                y += 40;
-            }
-        }
-        if (app->route_report[0]) {
-            int lines = 0;
-            for (const char *c = app->route_report; *c; c++)
-                if (*c == '\n') lines++;
-            GuiLabel((Rectangle) {x, y, w, 18 * lines}, app->route_report);
-            y += 18 * lines + 4;
-        }
-
-        // ---- Bypass diode optimiser ----
-        GuiLine((Rectangle) {x, y, w, 1}, NULL);
-        y += 8;
-        GuiLabel((Rectangle) {x, y, w, 20}, "BYPASS DIODE OPTIMISER");
-        y += 22;
-        GuiLabel((Rectangle) {x, y, w, 18}, TextFormat("Uses diode: %s, route scenario above",
-                                                      DIODE_MODELS[app->sim_settings.diode_model].short_name));
-        y += 20;
-        GuiLabel((Rectangle) {x, y, 80, 20}, "Max diodes:");
-        static bool maxdEdit = false;
-        if (GuiSpinner((Rectangle) {x + 85, y, 90, 20}, NULL, &app->diode_opt.max_diodes, 0, MAX_BYPASS_DIODES,
-                       maxdEdit))
-            maxdEdit = !maxdEdit;
-        y += 24;
-        static FloatFieldState g_mingain;
-        FloatField(app, x, y, "Min gain:", &g_mingain, &app->diode_opt.min_gain_wh, 1.0f, 0.0f, 1000.0f, "Wh/diode");
-        y += 26;
-        if (GuiButton((Rectangle) {x, y, w, 28}, "#79#Optimise Diodes (replaces all)")) RunDiodeOptimizer(app);
-        y += 32;
-        if (app->diode_opt_report[0]) {
-            int lines = 1;
-            for (const char *c = app->diode_opt_report; *c; c++)
-                if (*c == '\n') lines++;
-            GuiLabel((Rectangle) {x, y, w, 18 * lines}, app->diode_opt_report);
-            y += 18 * lines + 4;
-        }
-        GuiLabel((Rectangle) {x, y, w, 18}, "Keep a layout: Import tab > Save Project");
-        y += 20;
-    }
-
-    return y;
+    return DrawInstantAndDayTools(app, x, y, w);
 }
 void DrawStatusBar(AppState *app) {
     int y = app->screen_height - 25;

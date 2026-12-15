@@ -299,7 +299,7 @@ float StringWiringResistance(AppState *app, const CellString *str, float *out_ju
 // irradiance in W/m2, indexed like app->cells. Segment diodes and per-cell diode
 // flags are both converted to diode segments, so the two sims treat them the same.
 // Fills cell_indices (string order -> app->cells index); returns the cell count.
-static int SolveStringPhysical(AppState *app, const CellString *str, const float *poa_by_cell,
+static int SolveStringPhysical(AppState *app, const CellString *str, const float *poa_by_cell, float ambient_c,
                                StringSimResult *result, BypassDetail *detail, int *cell_indices) {
     CellPreset *preset = &app->cell;
     static IVTrace traces[MAX_CELLS_PER_STRING];
@@ -313,7 +313,7 @@ static int SolveStringPhysical(AppState *app, const CellString *str, const float
         for (int c = 0; c < app->cell_count; c++) {
             if (app->cells[c].string_id == str->id && app->cells[c].order_in_string == order) {
                 float poa = poa_by_cell[c];
-                temps[n] = CellTempFromIrradiance(app->sim_settings.ambient_temp, poa);
+                temps[n] = CellTempFromIrradiance(ambient_c, poa);
                 IVTrace_CreateCellTrace(&traces[n], preset->voc, preset->isc, preset->n_ideal, preset->series_r,
                                         poa / 1000.0f, temps[n]);
                 order_to_idx[order] = n;
@@ -351,8 +351,8 @@ static int SolveStringPhysical(AppState *app, const CellString *str, const float
     return n;
 }
 
-float SimAllStringsNetPower(AppState *app, const float *poa_by_cell, const float *wire_r, float *diode_cond_w,
-                            float *diode_leak_w, float *hotspot_w) {
+float SimAllStringsNetPower(AppState *app, const float *poa_by_cell, float ambient_c, const float *wire_r,
+                            float *diode_cond_w, float *diode_leak_w, float *hotspot_w) {
     float net = 0;
     static BypassDetail detail;
     int cell_indices[MAX_CELLS_PER_STRING];
@@ -360,7 +360,7 @@ float SimAllStringsNetPower(AppState *app, const float *poa_by_cell, const float
         CellString *str = &app->strings[s];
         if (str->cell_count == 0) continue;
         StringSimResult r;
-        SolveStringPhysical(app, str, poa_by_cell, &r, &detail, cell_indices);
+        SolveStringPhysical(app, str, poa_by_cell, ambient_c, &r, &detail, cell_indices);
         if (wire_r) StringSim_ApplySeriesResistance(&r, wire_r[s]);
         net += MpptNetPower(app->sim_settings.mppt_type, app->sim_settings.battery_voltage,
                             app->sim_settings.mppt_vin_min, &r.iv_trace, NULL, NULL, NULL);
@@ -565,7 +565,7 @@ void AppInit(AppState *app) {
     app->sim_settings.tz_hours = -99.0f; // derive from longitude (route sim sets ACST explicitly)
     RouteSimDefaults(&app->route_settings);
     app->diode_opt.max_diodes = MAX_BYPASS_DIODES;
-    app->diode_opt.min_gain_wh = 2.0f;
+    app->diode_opt.min_gain_wh = 0.5f; // Wh over the race: below this a diode's gain is model noise
     app->sim_settings.diode_model = 1; // PMEG045T100EPE reference Schottky
     app->sim_settings.rev_rsh = 20.0f; // cell sheet minimum; placeholder until reverse I-V is measured
     app->sim_settings.rev_vbr = 15.0f; // generic c-Si placeholder
@@ -647,7 +647,13 @@ void CheckForUpdatesOnStartup(AppState *app) {
 //------------------------------------------------------------------------------
 // Mesh Loading
 //------------------------------------------------------------------------------
-bool LoadVehicleMesh(AppState *app, const char *path) {
+// keep_layout: loading a project - keep the cells, wiring, diodes and snap grid that
+// were just read from the file instead of starting a fresh layout.
+static bool LoadVehicleMeshEx(AppState *app, const char *path, bool keep_layout);
+
+bool LoadVehicleMesh(AppState *app, const char *path) { return LoadVehicleMeshEx(app, path, false); }
+
+static bool LoadVehicleMeshEx(AppState *app, const char *path, bool keep_layout) {
     // Unload existing mesh
     if (app->mesh_loaded) {
         UnloadModel(app->vehicle_model);
@@ -687,14 +693,16 @@ bool LoadVehicleMesh(AppState *app, const char *path) {
     // Reset camera to fit mesh
     CameraFitToBounds(&app->cam, app->mesh_bounds);
 
-    // Clear existing cells
-    ClearAllCells(app);
+    if (!keep_layout) {
+        // Clear existing cells
+        ClearAllCells(app);
 
-    // Require re-anchoring the grid on each newly loaded mesh.
-    app->snap.grid_origin = (Vector3){0, 0, 0};
-    app->snap.grid_normal = (Vector3){0, 1, 0};
-    app->snap.setting_grid_origin = false;
-    app->snap.grid_configured = false;
+        // Require re-anchoring the grid on each newly loaded mesh.
+        app->snap.grid_origin = (Vector3){0, 0, 0};
+        app->snap.grid_normal = (Vector3){0, 1, 0};
+        app->snap.setting_grid_origin = false;
+        app->snap.grid_configured = false;
+    }
 
     SetStatus(app, "Loaded mesh: %s", GetFileName(path));
     return true;
@@ -2427,7 +2435,8 @@ void RunStaticSimulation(AppState *app) {
         static BypassDetail detail;
         int cell_indices[MAX_CELLS_PER_STRING];
         StringSimResult sim_result;
-        int string_cell_count = SolveStringPhysical(app, str, poa_by_cell, &sim_result, &detail, cell_indices);
+        int string_cell_count = SolveStringPhysical(app, str, poa_by_cell, app->sim_settings.ambient_temp, &sim_result, &detail,
+                                                    cell_indices);
 
         // Wiring resistance: shifts the whole string curve before the MPPT picks a point
         str->wire_res_ohm = StringWiringResistance(app, str, &str->wire_jumper_m);
@@ -2645,7 +2654,8 @@ void RunTimeSimulationAnimated(AppState *app) {
                 static BypassDetail detail;
                 int cell_indices[MAX_CELLS_PER_STRING];
                 StringSimResult sim_result;
-                int string_cell_count = SolveStringPhysical(app, str, poa_by_cell, &sim_result, &detail, cell_indices);
+                int string_cell_count = SolveStringPhysical(app, str, poa_by_cell, app->sim_settings.ambient_temp, &sim_result, &detail,
+                                                    cell_indices);
                 StringSim_ApplySeriesResistance(&sim_result, string_wire_r[s]);
 
                 step_diode_cond += detail.diode_cond_w;
@@ -3935,7 +3945,8 @@ bool SaveProject(AppState *app, const char *path) {
         fprintf(f, "\n");
         if (app->route_path[0]) fprintf(f, "ROUTEPATH %s\n", app->route_path);
         if (app->route_log_path[0]) fprintf(f, "ROUTELOG %d %s\n", rs->use_log ? 1 : 0, app->route_log_path);
-        fprintf(f, "DIODEOPT %d %.3f\n", app->diode_opt.max_diodes, app->diode_opt.min_gain_wh);
+        fprintf(f, "ROUTEMODE %d %d\n", rs->use_log ? 1 : 0, rs->use_weather ? 1 : 0);
+        fprintf(f, "DIODEOPT2 %d %.3f\n", app->diode_opt.max_diodes, app->diode_opt.min_gain_wh);
     }
     fprintf(f, "DIODEMODEL %d %.6f %.6f %.6f %.6f\n", app->sim_settings.diode_model, app->sim_settings.rev_rsh,
             app->sim_settings.rev_vbr, app->sim_settings.rev_a, app->sim_settings.rev_m);
@@ -4007,7 +4018,7 @@ bool LoadProject(AppState *app, const char *path) {
     LoadRouteCSV(app, NULL);
     LoadRouteLogCSV(app, NULL);
     app->diode_opt.max_diodes = MAX_BYPASS_DIODES;
-    app->diode_opt.min_gain_wh = 2.0f;
+    app->diode_opt.min_gain_wh = 0.5f;
     // ...and before DIODEMODEL with the default diode / reverse-bias placeholders
     app->sim_settings.diode_model = 1;
     app->sim_settings.rev_rsh = 20.0f;
@@ -4110,10 +4121,17 @@ bool LoadProject(AppState *app, const char *path) {
                 strncpy(rp, line + 9 + consumed, sizeof(rp) - 1);
                 rp[strcspn(rp, "\r\n")] = 0;
                 if (LoadRouteLogCSV(app, rp)) app->route_settings.use_log = use != 0;
-                else SetStatus(app, "Race log not found: %s", rp);
+                else SetStatus(app, "Race plan not found: %s (using the built-in plan)", rp);
             }
         } else if (strncmp(line, "DIODEOPT ", 9) == 0) {
-            sscanf(line + 9, "%d %f", &app->diode_opt.max_diodes, &app->diode_opt.min_gain_wh);
+            // Older files: budget only (their 2 Wh minimum gain stopped the optimiser too early)
+            sscanf(line + 9, "%d", &app->diode_opt.max_diodes);
+        } else if (strncmp(line, "DIODEOPT2 ", 10) == 0) {
+            sscanf(line + 10, "%d %f", &app->diode_opt.max_diodes, &app->diode_opt.min_gain_wh);
+        } else if (strncmp(line, "ROUTEMODE ", 10) == 0) {
+            int ul = 1, uw = 1;
+            if (sscanf(line + 10, "%d %d", &ul, &uw) >= 1) app->route_settings.use_log = ul != 0;
+            app->route_settings.use_weather = uw != 0;
         } else if (strncmp(line, "ROUTEPATH ", 10) == 0) {
             char rp[MAX_PATH_LENGTH] = {0};
             strncpy(rp, line + 10, sizeof(rp) - 1);
@@ -4206,7 +4224,8 @@ bool LoadProject(AppState *app, const char *path) {
 
     // Reload mesh now that scale/rotation are restored
     if (loaded_mesh_path[0]) {
-        if (LoadVehicleMesh(app, loaded_mesh_path)) {
+        // keep_layout: LoadVehicleMesh would otherwise clear the cells just read
+        if (LoadVehicleMeshEx(app, loaded_mesh_path, true)) {
             UpdateMeshTransform(app);
         } else {
             SetStatus(app, "Project loaded but bundled mesh failed to import");
