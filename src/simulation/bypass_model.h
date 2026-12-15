@@ -89,4 +89,15 @@ void BypassSim_SolveString(const IVTrace *cells, const float *cell_temp, int n_c
                            int n_segs, const DiodeModel *dm, float fixed_vf, const CellReverseModel *rev,
                            StringSimResult *result, BypassDetail *detail);
 
+// Building blocks for fast optimisers that re-solve many segment layouts on the
+// same cell data (see diode_optimizer.c):
+// One cell's voltage at grid currents k*di (k = 0..k_count-1): forward curve below
+// its Isc, Bishop reverse branch above.
+void BypassSim_CellGrid(const IVTrace *cell, const CellReverseModel *rev, float di, int k_count, float *out_v);
+// Voltage of one diode segment at external current I, given G[k] = summed voltage of
+// the cells it spans on the same grid. Adds the diode's conduction (W) and leakage
+// (W) losses at that current to *cond_w / *leak_w when non-NULL.
+float BypassSim_SegmentVoltage(const float *G, float di, int k_count, float I, const DiodeModel *dm, float fixed_vf,
+                               float tc, float *cond_w, float *leak_w);
+
 #endif // BYPASS_MODEL_H

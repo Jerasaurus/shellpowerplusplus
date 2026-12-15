@@ -563,6 +563,8 @@ void AppInit(AppState *app) {
     app->sim_settings.wire_lead_m = 0.0f;
     app->sim_settings.tz_hours = -99.0f; // derive from longitude (route sim sets ACST explicitly)
     RouteSimDefaults(&app->route_settings);
+    app->diode_opt.max_diodes = MAX_BYPASS_DIODES;
+    app->diode_opt.min_gain_wh = 2.0f;
     app->sim_settings.diode_model = 1; // PMEG045T100EPE reference Schottky
     app->sim_settings.rev_rsh = 20.0f; // cell sheet minimum; placeholder until reverse I-V is measured
     app->sim_settings.rev_vbr = 15.0f; // generic c-Si placeholder
@@ -3911,6 +3913,8 @@ bool SaveProject(AppState *app, const char *path) {
         for (int h = 0; h < ROUTE_PROFILE_HOURS; h++) fprintf(f, " %.3f", rs->profile_kmh[h]);
         fprintf(f, "\n");
         if (app->route_path[0]) fprintf(f, "ROUTEPATH %s\n", app->route_path);
+        if (app->route_log_path[0]) fprintf(f, "ROUTELOG %d %s\n", rs->use_log ? 1 : 0, app->route_log_path);
+        fprintf(f, "DIODEOPT %d %.3f\n", app->diode_opt.max_diodes, app->diode_opt.min_gain_wh);
     }
     fprintf(f, "DIODEMODEL %d %.6f %.6f %.6f %.6f\n", app->sim_settings.diode_model, app->sim_settings.rev_rsh,
             app->sim_settings.rev_vbr, app->sim_settings.rev_a, app->sim_settings.rev_m);
@@ -3980,6 +3984,9 @@ bool LoadProject(AppState *app, const char *path) {
     // ...before ROUTESIM with route defaults and the built-in route
     RouteSimDefaults(&app->route_settings);
     LoadRouteCSV(app, NULL);
+    LoadRouteLogCSV(app, NULL);
+    app->diode_opt.max_diodes = MAX_BYPASS_DIODES;
+    app->diode_opt.min_gain_wh = 2.0f;
     // ...and before DIODEMODEL with the default diode / reverse-bias placeholders
     app->sim_settings.diode_model = 1;
     app->sim_settings.rev_rsh = 20.0f;
@@ -4075,6 +4082,17 @@ bool LoadProject(AppState *app, const char *path) {
                     p += n;
                 }
             }
+        } else if (strncmp(line, "ROUTELOG ", 9) == 0) {
+            int use = 1, consumed = 0;
+            char rp[MAX_PATH_LENGTH] = {0};
+            if (sscanf(line + 9, "%d %n", &use, &consumed) >= 1) {
+                strncpy(rp, line + 9 + consumed, sizeof(rp) - 1);
+                rp[strcspn(rp, "\r\n")] = 0;
+                if (LoadRouteLogCSV(app, rp)) app->route_settings.use_log = use != 0;
+                else SetStatus(app, "Race log not found: %s", rp);
+            }
+        } else if (strncmp(line, "DIODEOPT ", 9) == 0) {
+            sscanf(line + 9, "%d %f", &app->diode_opt.max_diodes, &app->diode_opt.min_gain_wh);
         } else if (strncmp(line, "ROUTEPATH ", 10) == 0) {
             char rp[MAX_PATH_LENGTH] = {0};
             strncpy(rp, line + 10, sizeof(rp) - 1);

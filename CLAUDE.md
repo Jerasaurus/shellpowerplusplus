@@ -60,6 +60,8 @@ The simulation is a real single-diode IV-curve model, not a cosine-only approxim
 
 `RunRouteSimulation` / `RunRouteSpeedSweep` (`src/route_sim.c`) drive the Darwin–Adelaide route day by day: heading = road bearing (built-in town waypoints, or a lat,lon CSV), sun from the car's actual location at ACST (`route_settings.tz_hours` = 9.5; `sim_settings.tz_hours` <= -50 keeps the old longitude-rounded zone), 30-min control stops, and optional tilted static charging before 08:00 / after 17:00. Power per step comes from `SimAllStringsNetPower` (same physical model as the other sims).
 
+`RunDiodeOptimizer` (`src/diode_optimizer.c`, Sim tab "BYPASS DIODE OPTIMISER") caches the route scenario's per-cell irradiance once through a `RouteStepSink`, then greedily splits each string into diode segments (best race-energy gain per added diode first, budget `diode_opt.max_diodes`, stop below `diode_opt.min_gain_wh`), splits segments that exceed the diode's reverse rating, writes the diodes into the project and re-runs the route sim. A race log CSV (`LoadRouteLogCSV`: race_day, local_hour, status, start_km, end_km[, solar_in_wh]) can drive the route sim instead of a speed.
+
 `RunStaticSimulation` is the instant-time path; `RunTimeSimulationAnimated` integrates over a day using `time_samples × heading_samples` from the auto-layout/sim settings.
 
 ### Auto-layout (`auto_layout.c`)

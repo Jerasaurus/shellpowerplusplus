@@ -1544,6 +1544,21 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
         if (GuiButton((Rectangle) {x + bw2 + 4, y, bw2, 22}, "Built-in route")) LoadRouteCSV(app, NULL);
         y += 26;
 
+        // Race log (team strategy output): position per hour for every race day
+        if (GuiButton((Rectangle) {x, y, w, 22}, "Load race log CSV (race_day,local_hour,...)")) {
+            char path[MAX_PATH_LENGTH] = {0};
+            if (OpenFileDialog(path, MAX_PATH_LENGTH, NULL)) {
+                if (LoadRouteLogCSV(app, path)) SetStatus(app, "Race log loaded: %d hourly rows", app->route_log_count);
+                else SetStatus(app, "Could not read race log (needs race_day, local_hour, start_km, end_km)");
+            }
+        }
+        y += 26;
+        if (app->route_log_count > 0) {
+            GuiCheckBox((Rectangle) {x, y, 20, 20}, TextFormat("Follow race log (%d rows)", app->route_log_count),
+                        &rs->use_log);
+            y += 24;
+        }
+
         static FloatFieldState g_rspeed, g_rtilt, g_rstep;
         FloatField(app, x, y, "Speed:", &g_rspeed, &rs->speed_kmh, 1.0f, 10.0f, 150.0f, "km/h");
         y += 24;
@@ -1580,6 +1595,14 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
                      rr->diode_cond_wh, rr->diode_leak_wh, rr->max_hotspot_w);
             GuiLabel((Rectangle) {x, y, w, 54}, buf);
             y += 58;
+            if (rr->has_ref) {
+                char rb[256];
+                int l = snprintf(rb, sizeof(rb), "Log's own solar estimate: %.0f Wh\nPer day (sim/log):", rr->ref_total_wh);
+                for (int d = 0; d < rr->days && d < ROUTE_MAX_DAYS && l < (int)sizeof(rb); d++)
+                    l += snprintf(rb + l, sizeof(rb) - l, " %.0f/%.0f", rr->day_wh[d], rr->ref_day_wh[d]);
+                GuiLabel((Rectangle) {x, y, w, 36}, rb);
+                y += 40;
+            }
         }
         if (app->route_report[0]) {
             int lines = 0;
@@ -1588,6 +1611,35 @@ int DrawSimulationPanel(AppState *app, int x, int y, int w) {
             GuiLabel((Rectangle) {x, y, w, 18 * lines}, app->route_report);
             y += 18 * lines + 4;
         }
+
+        // ---- Bypass diode optimiser ----
+        GuiLine((Rectangle) {x, y, w, 1}, NULL);
+        y += 8;
+        GuiLabel((Rectangle) {x, y, w, 20}, "BYPASS DIODE OPTIMISER");
+        y += 22;
+        GuiLabel((Rectangle) {x, y, w, 18}, TextFormat("Uses diode: %s, route scenario above",
+                                                      DIODE_MODELS[app->sim_settings.diode_model].short_name));
+        y += 20;
+        GuiLabel((Rectangle) {x, y, 80, 20}, "Max diodes:");
+        static bool maxdEdit = false;
+        if (GuiSpinner((Rectangle) {x + 85, y, 90, 20}, NULL, &app->diode_opt.max_diodes, 0, MAX_BYPASS_DIODES,
+                       maxdEdit))
+            maxdEdit = !maxdEdit;
+        y += 24;
+        static FloatFieldState g_mingain;
+        FloatField(app, x, y, "Min gain:", &g_mingain, &app->diode_opt.min_gain_wh, 1.0f, 0.0f, 1000.0f, "Wh/diode");
+        y += 26;
+        if (GuiButton((Rectangle) {x, y, w, 28}, "#79#Optimise Diodes (replaces all)")) RunDiodeOptimizer(app);
+        y += 32;
+        if (app->diode_opt_report[0]) {
+            int lines = 1;
+            for (const char *c = app->diode_opt_report; *c; c++)
+                if (*c == '\n') lines++;
+            GuiLabel((Rectangle) {x, y, w, 18 * lines}, app->diode_opt_report);
+            y += 18 * lines + 4;
+        }
+        GuiLabel((Rectangle) {x, y, w, 18}, "Keep a layout: Import tab > Save Project");
+        y += 20;
     }
 
     return y;

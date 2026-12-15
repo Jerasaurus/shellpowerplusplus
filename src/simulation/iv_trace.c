@@ -38,16 +38,18 @@ static float LinInterp(const float *xs, const float *ys, int n, float x0, bool a
     return t * ys[ix1] + (1.0f - t) * ys[ix0];
 }
 
+// Cell traces store I descending / V ascending; string traces (string_sim.c,
+// bypass_model.c) store I ascending / V descending. Detect the order per trace.
 float IVTrace_InterpV(const IVTrace *trace, float current) {
     if (trace->n_samples < 2) return 0;
-    // I array is descending (Isc to 0), so ascending=false
-    return LinInterp(trace->I, trace->V, trace->n_samples, current, false);
+    bool ascending = trace->I[trace->n_samples - 1] > trace->I[0];
+    return LinInterp(trace->I, trace->V, trace->n_samples, current, ascending);
 }
 
 float IVTrace_InterpI(const IVTrace *trace, float voltage) {
     if (trace->n_samples < 2) return 0;
-    // V array is ascending (0 to Voc), so ascending=true
-    return LinInterp(trace->V, trace->I, trace->n_samples, voltage, true);
+    bool ascending = trace->V[trace->n_samples - 1] > trace->V[0];
+    return LinInterp(trace->V, trace->I, trace->n_samples, voltage, ascending);
 }
 
 void IVTrace_CreateSimple(IVTrace *trace, float voc, float isc, float vmp, float imp,

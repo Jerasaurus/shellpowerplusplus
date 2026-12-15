@@ -254,6 +254,7 @@ typedef struct {
     bool skip_day1_morning;                  // no static charging before the Darwin start
     float tz_hours;                          // clock zone for race times (ACST = 9.5)
     float step_min;                          // time step (minutes)
+    bool use_log;                            // follow the loaded race log instead of a speed
 } RouteSimSettings;
 
 typedef struct {
@@ -265,7 +266,19 @@ typedef struct {
     float total_wh, drive_wh, static_wh, stop_wh; // net energy into the battery by activity
     float day_wh[ROUTE_MAX_DAYS];
     float diode_cond_wh, diode_leak_wh, max_hotspot_w;
+    bool has_ref;                     // race log carried its own solar estimate
+    float ref_total_wh, ref_day_wh[ROUTE_MAX_DAYS];
 } RouteSimResults;
+
+// Receives each route step's per-cell irradiance (W/m2, indexed like app->cells)
+// and its length (h); returns the net power to book for that step.
+typedef float (*RouteStepSink)(void *user, const float *poa_by_cell, float step_h);
+
+// Bypass diode placement optimiser (diode_optimizer.c)
+typedef struct {
+    int max_diodes;          // total budget across all strings (<= MAX_BYPASS_DIODES)
+    float min_gain_wh;       // stop when the next diode adds less race energy than this
+} DiodeOptSettings;
 
 typedef struct TimeSimResults {
     float total_energy_wh; // Total energy over the day (Watt-hours)
@@ -349,6 +362,13 @@ typedef struct {
     char route_path[MAX_PATH_LENGTH]; // custom route CSV ("" = built-in Darwin-Adelaide)
     void *route_points;        // loaded custom route (RoutePoint array, owned by route_sim.c)
     int route_point_count;
+    void *route_log;           // loaded race log (RouteLogRow array, owned by route_sim.c)
+    int route_log_count;
+    char route_log_path[MAX_PATH_LENGTH];
+
+    // Bypass diode optimiser
+    DiodeOptSettings diode_opt;
+    char diode_opt_report[2048];
 
     // Snap settings
     SnapSettings snap;
@@ -540,6 +560,17 @@ void RunRouteSimulation(AppState *app);   // one run with route_settings
 void RunRouteSpeedSweep(AppState *app);   // 70/80/90 km/h (+ profile) -> route_report
 bool LoadRouteCSV(AppState *app, const char *path);        // lat,lon per line, Darwin -> Adelaide
 bool LoadSpeedProfileCSV(AppState *app, const char *path); // hour,speed_kmh for 8..16
+// Race log with race_day, local_hour, status, start_km, end_km[, solar_in_wh] columns
+// (NULL/"" clears it). Sets route_settings.use_log.
+bool LoadRouteLogCSV(AppState *app, const char *path);
+// One route run; const_kmh <= 0 and !use_profile follows the race log when loaded.
+bool RouteSimCore(AppState *app, bool use_profile, float const_kmh, RouteSimResults *out, const char *label,
+                  bool draw, RouteStepSink sink, void *sink_user);
+
+// Place bypass diodes on every string to maximise race energy for the current route
+// scenario (race log, profile or constant speed) with the selected diode model.
+// Replaces all existing diodes; writes a summary to diode_opt_report.
+void RunDiodeOptimizer(AppState *app);
 
 // Snap-grid plane basis used by wiring/export (auto_wire.c)
 void WireGridBasis(AppState *app, Vector3 *t1, Vector3 *t2);

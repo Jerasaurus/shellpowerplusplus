@@ -164,6 +164,7 @@ set(SOURCES
     src/simulation/string_sim.c
     src/simulation/bypass_model.c
     src/route_sim.c
+    src/diode_optimizer.c
 )
 
 # Executable

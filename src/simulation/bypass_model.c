@@ -88,11 +88,18 @@ float Diode_Vf(const DiodeModel *dm, float i, float tc, float fixed_vf) {
     case DIODE_KIND_FIXED:
         return fixed_vf;
     case DIODE_KIND_SPICE: {
-        float T = tc + 273.15f;
-        float vt = K_BOLTZ_EV * T;
-        float ratio = T / T_NOM_K;
-        float is_t = dm->is * powf(ratio, dm->xti / dm->n) * expf((ratio - 1.0f) * dm->eg / (dm->n * vt));
-        return dm->n * vt * logf(i / is_t + 1.0f) + i * dm->rs;
+        // IS(T) depends only on the model and temperature: cache the last one
+        static const DiodeModel *c_dm = NULL;
+        static float c_tc = -1e9f, c_vt = 0, c_is = 0;
+        if (dm != c_dm || tc != c_tc) {
+            float T = tc + 273.15f;
+            c_vt = K_BOLTZ_EV * T;
+            float ratio = T / T_NOM_K;
+            c_is = dm->is * powf(ratio, dm->xti / dm->n) * expf((ratio - 1.0f) * dm->eg / (dm->n * c_vt));
+            c_dm = dm;
+            c_tc = tc;
+        }
+        return dm->n * c_vt * logf(i / c_is + 1.0f) + i * dm->rs;
     }
     case DIODE_KIND_SMART: {
         float scale = 1.0f + (dm->hot_scale - 1.0f) * (tc - 25.0f) / 100.0f;
@@ -438,4 +445,26 @@ void BypassSim_SolveString(const IVTrace *cells, const float *cell_temp, int n_c
     free(G);
     free(E);
     free(seg_t);
+}
+
+void BypassSim_CellGrid(const IVTrace *cell, const CellReverseModel *rev, float di, int k_count, float *out_v) {
+    BuildReverseTable(rev);
+    for (int k = 0; k < k_count; k++) {
+        float I = k * di;
+        out_v[k] = (I < cell->Isc) ? IVTrace_InterpV(cell, I) : -ReverseVoltage(I - cell->Isc);
+    }
+}
+
+float BypassSim_SegmentVoltage(const float *G, float di, int k_count, float I, const DiodeModel *dm, float fixed_vf,
+                               float tc, float *cond_w, float *leak_w) {
+    Grid g = {k_count, di};
+    bool cond;
+    float ic, lk;
+    float v = SegmentEval(&g, G, I, dm, fixed_vf, tc, &cond, &ic, &lk);
+    if (cond) {
+        if (cond_w) *cond_w += Diode_Vf(dm, I - ic, tc, fixed_vf) * (I - ic);
+    } else if (leak_w) {
+        *leak_w += lk * (v > 0 ? v : 0);
+    }
+    return v;
 }
