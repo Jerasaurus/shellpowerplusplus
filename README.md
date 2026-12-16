@@ -68,7 +68,7 @@ Under **Show advanced settings → RACE SCENARIO**:
 - **Load plan CSV**: a new `speed_vs_time.csv` from `simtool optimize` (or an hourly race log, below). **Built-in plan** switches back.
 - **Constant speed**: drive at one speed with the plan's control stops; **Compare 70/80/90 km/h + plan** runs all of them.
 - **Load route CSV**: one `lat,lon` line per point, Darwin to Adelaide. **Built-in route** switches back.
-- **Step**: simulation time step, 60 min by default. Hourly is about 3× faster than 10 min and within about 1% on race energy; use a shorter step for a final check.
+- **Step**: simulation time step, 10 min by default. 60 min runs about 3× faster for quick comparisons, within about 1% on race energy.
 - **NASA clear-sky weather** off: use the simple clear-sky model with the `Irrad.` and `Ambient` values instead.
 
 To rebuild the built-in scenario after re-running simtool:

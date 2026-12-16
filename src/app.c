@@ -4102,7 +4102,7 @@ bool LoadProject(AppState *app, const char *path) {
         } else if (strncmp(line, "ROUTESIM ", 9) == 0) {
             RouteSimSettings *rs = &app->route_settings;
             int up = 0, st = 0, sk = 0, consumed = 0;
-            float old_step; // older files' 10-minute step: ignored, the hourly default (or ROUTEMODE) applies
+            float old_step; // older files' step: ignored, the default (or the ROUTEMODE line) applies
             if (sscanf(line + 9, "%f %d %d %f %d %f %f%n", &rs->speed_kmh, &up, &st, &rs->tilt_max_deg, &sk,
                        &rs->tz_hours, &old_step, &consumed) >= 7) {
                 rs->use_profile = up != 0;

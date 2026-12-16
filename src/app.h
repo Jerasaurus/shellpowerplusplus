@@ -253,7 +253,7 @@ typedef struct {
     float tilt_max_deg;                      // static-charging roll toward the sun (0 = flat)
     bool skip_day1_morning;                  // no static charging before the Darwin start
     float tz_hours;                          // clock zone for race times (ACST = 9.5)
-    float step_min;                          // time step (minutes, default 60)
+    float step_min;                          // time step (minutes, default 10)
     bool use_log;                            // follow the race plan (built-in or loaded) - the default
     bool use_weather;                        // NASA POWER clear-sky DNI/DHI/air temp along the route
 } RouteSimSettings;
